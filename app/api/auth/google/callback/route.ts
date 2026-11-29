@@ -75,12 +75,17 @@ export async function GET(req: NextRequest) {
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
 
   if (!clientId || !clientSecret) {
+    console.error("Google OAuth configuration is missing.");
     return fail(appUrl, "google_not_configured");
   }
 
   const params = req.nextUrl.searchParams;
 
   if (params.get("error")) {
+    console.error(
+      "Google authorization returned an error:",
+      params.get("error")
+    );
     return fail(appUrl, "google_cancelled");
   }
 
@@ -99,6 +104,15 @@ export async function GET(req: NextRequest) {
     !nonce ||
     !verifier
   ) {
+    console.error("Google OAuth state or temporary cookie validation failed.", {
+      hasCode: Boolean(code),
+      hasState: Boolean(state),
+      hasSavedState: Boolean(savedState),
+      stateMatches: Boolean(state && savedState && state === savedState),
+      hasNonce: Boolean(nonce),
+      hasVerifier: Boolean(verifier),
+    });
+
     return fail(appUrl, "google_failed");
   }
 
@@ -116,9 +130,17 @@ export async function GET(req: NextRequest) {
         grant_type: "authorization_code",
         code_verifier: verifier,
       }),
+      cache: "no-store",
     });
 
     if (!tokenRes.ok) {
+      const errorDetails = await tokenRes.text();
+
+      console.error("Google token exchange failed:", {
+        status: tokenRes.status,
+        details: errorDetails,
+      });
+
       return fail(appUrl, "google_failed");
     }
 
@@ -130,6 +152,7 @@ export async function GET(req: NextRequest) {
     const { id_token, access_token } = tokenData;
 
     if (!id_token) {
+      console.error("Google token response did not contain an ID token.");
       return fail(appUrl, "google_failed");
     }
 
@@ -144,6 +167,13 @@ export async function GET(req: NextRequest) {
       typeof payload.email !== "string" ||
       !payload.sub
     ) {
+      console.error("Google ID token validation failed.", {
+        nonceMatches: payload.nonce === nonce,
+        emailVerified: payload.email_verified === true,
+        hasEmail: typeof payload.email === "string",
+        hasSubject: Boolean(payload.sub),
+      });
+
       return fail(appUrl, "google_failed");
     }
 
@@ -200,10 +230,12 @@ export async function GET(req: NextRequest) {
 
       if (user) {
         if (user.googleId && user.googleId !== payload.sub) {
+          console.error("Google account conflict detected.");
           return fail(appUrl, "google_account_conflict");
         }
 
         if (user.status !== "active") {
+          console.error("Google sign-in blocked: user is not active.");
           return fail(appUrl, "google_failed");
         }
 
@@ -222,16 +254,15 @@ export async function GET(req: NextRequest) {
     }
 
     if (user.status !== "active") {
+      console.error("Google sign-in blocked: user is not active.");
       return fail(appUrl, "google_failed");
     }
 
-    // Upload the Google photo to Cloudinary.
     const cloudinaryImage = await saveGoogleImage(
       googleImage,
       payload.sub
     );
 
-    // Only replace the stored image when Cloudinary upload succeeds.
     if (cloudinaryImage) {
       user.image = cloudinaryImage;
       await user.save();
@@ -248,10 +279,10 @@ export async function GET(req: NextRequest) {
 
     return clearTemp(res);
   } catch (error) {
-    console.error(
-      "Google callback error:",
-      error instanceof Error ? error.message : "unknown"
-    );
+    console.error("Google callback error:", {
+      name: error instanceof Error ? error.name : "UnknownError",
+      message: error instanceof Error ? error.message : "Unknown error",
+    });
 
     return fail(appUrl, "google_failed");
   }
