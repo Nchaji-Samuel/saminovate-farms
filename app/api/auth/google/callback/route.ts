@@ -22,6 +22,9 @@ function clearTemp(res: NextResponse) {
     res.cookies.set(name, "", {
       path: "/api/auth/google",
       maxAge: 0,
+      httpOnly: true,
+      secure: true,
+      sameSite: "lax",
     });
   }
 
@@ -30,7 +33,9 @@ function clearTemp(res: NextResponse) {
 
 function fail(appUrl: string, code: string) {
   return clearTemp(
-    NextResponse.redirect(new URL(`/login?error=${code}`, appUrl))
+    NextResponse.redirect(
+      new URL(`/login?error=${encodeURIComponent(code)}`, appUrl)
+    )
   );
 }
 
@@ -70,7 +75,10 @@ async function saveGoogleImage(
 }
 
 export async function GET(req: NextRequest) {
-  const appUrl = process.env.APP_URL ?? "http://localhost:3000";
+  const appUrl = (
+    process.env.APP_URL ?? "http://localhost:3000"
+  ).replace(/\/+$/, "");
+
   const clientId = process.env.GOOGLE_CLIENT_ID;
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
 
@@ -82,10 +90,7 @@ export async function GET(req: NextRequest) {
   const params = req.nextUrl.searchParams;
 
   if (params.get("error")) {
-    console.error(
-      "Google authorization returned an error:",
-      params.get("error")
-    );
+    console.error("Google authorization was cancelled or rejected.");
     return fail(appUrl, "google_cancelled");
   }
 
@@ -104,7 +109,7 @@ export async function GET(req: NextRequest) {
     !nonce ||
     !verifier
   ) {
-    console.error("Google OAuth state or temporary cookie validation failed.", {
+    console.error("Google OAuth temporary cookie validation failed.", {
       hasCode: Boolean(code),
       hasState: Boolean(state),
       hasSavedState: Boolean(savedState),
@@ -113,7 +118,7 @@ export async function GET(req: NextRequest) {
       hasVerifier: Boolean(verifier),
     });
 
-    return fail(appUrl, "google_failed");
+    return fail(appUrl, "google_state_failed");
   }
 
   try {
@@ -134,14 +139,32 @@ export async function GET(req: NextRequest) {
     });
 
     if (!tokenRes.ok) {
-      const errorDetails = await tokenRes.text();
+      let googleError = "unknown";
+
+      try {
+        const errorData = (await tokenRes.json()) as {
+          error?: string;
+        };
+
+        if (
+          typeof errorData.error === "string" &&
+          /^[a-z_]+$/i.test(errorData.error)
+        ) {
+          googleError = errorData.error;
+        }
+      } catch {
+        // Keep the safe generic error.
+      }
 
       console.error("Google token exchange failed:", {
         status: tokenRes.status,
-        details: errorDetails,
+        error: googleError,
       });
 
-      return fail(appUrl, "google_failed");
+      return fail(
+        appUrl,
+        `google_token_exchange_failed_${googleError}`
+      );
     }
 
     const tokenData = (await tokenRes.json()) as {
@@ -153,13 +176,29 @@ export async function GET(req: NextRequest) {
 
     if (!id_token) {
       console.error("Google token response did not contain an ID token.");
-      return fail(appUrl, "google_failed");
+      return fail(appUrl, "google_id_token_missing");
     }
 
-    const { payload } = await jwtVerify(id_token, JWKS, {
-      issuer: ["https://accounts.google.com", "accounts.google.com"],
-      audience: clientId,
-    });
+    let payload;
+
+    try {
+      const verified = await jwtVerify(id_token, JWKS, {
+        issuer: [
+          "https://accounts.google.com",
+          "accounts.google.com",
+        ],
+        audience: clientId,
+      });
+
+      payload = verified.payload;
+    } catch (error) {
+      console.error(
+        "Google ID token verification failed:",
+        error instanceof Error ? error.message : "unknown"
+      );
+
+      return fail(appUrl, "google_id_token_invalid");
+    }
 
     if (
       payload.nonce !== nonce ||
@@ -167,14 +206,14 @@ export async function GET(req: NextRequest) {
       typeof payload.email !== "string" ||
       !payload.sub
     ) {
-      console.error("Google ID token validation failed.", {
+      console.error("Google ID token claims validation failed.", {
         nonceMatches: payload.nonce === nonce,
         emailVerified: payload.email_verified === true,
         hasEmail: typeof payload.email === "string",
         hasSubject: Boolean(payload.sub),
       });
 
-      return fail(appUrl, "google_failed");
+      return fail(appUrl, "google_claims_failed");
     }
 
     const email = payload.email.toLowerCase();
@@ -187,29 +226,33 @@ export async function GET(req: NextRequest) {
     let googleImage: string | undefined;
 
     if (access_token) {
-      const profileRes = await fetch(
-        "https://www.googleapis.com/oauth2/v3/userinfo",
-        {
-          headers: {
-            Authorization: `Bearer ${access_token}`,
-          },
-          cache: "no-store",
-        }
-      );
+      try {
+        const profileRes = await fetch(
+          "https://www.googleapis.com/oauth2/v3/userinfo",
+          {
+            headers: {
+              Authorization: `Bearer ${access_token}`,
+            },
+            cache: "no-store",
+          }
+        );
 
-      if (profileRes.ok) {
-        const profile = (await profileRes.json()) as {
-          sub?: string;
-          picture?: string;
-        };
+        if (profileRes.ok) {
+          const profile = (await profileRes.json()) as {
+            sub?: string;
+            picture?: string;
+          };
 
-        if (
-          profile.sub === payload.sub &&
-          typeof profile.picture === "string" &&
-          profile.picture.startsWith("https://")
-        ) {
-          googleImage = profile.picture;
+          if (
+            profile.sub === payload.sub &&
+            typeof profile.picture === "string" &&
+            profile.picture.startsWith("https://")
+          ) {
+            googleImage = profile.picture;
+          }
         }
+      } catch {
+        console.error("Google profile image lookup failed.");
       }
     }
 
@@ -236,7 +279,7 @@ export async function GET(req: NextRequest) {
 
         if (user.status !== "active") {
           console.error("Google sign-in blocked: user is not active.");
-          return fail(appUrl, "google_failed");
+          return fail(appUrl, "google_account_inactive");
         }
 
         if (!user.googleId) {
@@ -255,7 +298,7 @@ export async function GET(req: NextRequest) {
 
     if (user.status !== "active") {
       console.error("Google sign-in blocked: user is not active.");
-      return fail(appUrl, "google_failed");
+      return fail(appUrl, "google_account_inactive");
     }
 
     const cloudinaryImage = await saveGoogleImage(
@@ -284,6 +327,6 @@ export async function GET(req: NextRequest) {
       message: error instanceof Error ? error.message : "Unknown error",
     });
 
-    return fail(appUrl, "google_failed");
+    return fail(appUrl, "google_callback_exception");
   }
 }
