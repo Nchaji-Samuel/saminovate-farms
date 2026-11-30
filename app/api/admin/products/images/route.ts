@@ -9,7 +9,6 @@ import { rateLimit } from "@/lib/rateLimit";
 import { cloudinary } from "@/lib/cloudinary";
 import { Product } from "@/lib/models/Product";
 
-
 const MAX_FILE_SIZE = 5 * 1024 * 1024;
 
 const ALLOWED_TYPES = [
@@ -82,19 +81,32 @@ export async function POST(request: NextRequest) {
     const file = formData.get("file");
     const altValue = formData.get("alt");
 
-    if (
-      typeof productIdValue !== "string" ||
-      !/^[1-9]\d*$/.test(productIdValue)
-    ) {
+    if (typeof productIdValue !== "string") {
       return NextResponse.json(
         { success: false, message: "Invalid product ID." },
         { status: 400 }
       );
     }
 
-    const productId = Number(productIdValue);
+    // Support MongoDB ObjectId and legacy numeric product IDs.
+    const isMongoId = /^[a-fA-F0-9]{24}$/.test(productIdValue);
+    const isNumericId = /^[1-9]\d*$/.test(productIdValue);
 
-    if (!Number.isSafeInteger(productId)) {
+    if (!isMongoId && !isNumericId) {
+      return NextResponse.json(
+        { success: false, message: "Invalid product ID." },
+        { status: 400 }
+      );
+    }
+
+    const numericProductId = isNumericId
+      ? Number(productIdValue)
+      : null;
+
+    if (
+      numericProductId !== null &&
+      !Number.isSafeInteger(numericProductId)
+    ) {
       return NextResponse.json(
         { success: false, message: "Invalid product ID." },
         { status: 400 }
@@ -143,7 +155,9 @@ export async function POST(request: NextRequest) {
 
     await connectDB();
 
-    const product = await Product.findOne({ id: productId });
+    const product = isMongoId
+      ? await Product.findById(productIdValue)
+      : await Product.findOne({ id: numericProductId });
 
     if (!product) {
       return NextResponse.json(
@@ -178,7 +192,9 @@ export async function POST(request: NextRequest) {
             }
 
             if (!uploadResult) {
-              reject(new Error("Cloudinary returned no upload result."));
+              reject(
+                new Error("Cloudinary returned no upload result.")
+              );
               return;
             }
 
