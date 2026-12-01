@@ -58,3 +58,5 @@ credentials/
 
 # Logs
 *.log
+# Local Netlify folder
+.netlify
