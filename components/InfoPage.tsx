@@ -1,3 +1,4 @@
+
 import Link from "next/link";
 import type { ReactNode } from "react";
 
@@ -8,7 +9,12 @@ type Props = {
   children: ReactNode;
 };
 
-export default function InfoPage({ title, intro, draft = false, children }: Props) {
+export default function InfoPage({
+  title,
+  intro,
+  draft = false,
+  children,
+}: Props) {
   return (
     <main className="mx-auto w-full max-w-4xl flex-1 space-y-6 p-4">
       <nav aria-label="Breadcrumb" className="text-sm text-gray-600">
@@ -25,8 +31,9 @@ export default function InfoPage({ title, intro, draft = false, children }: Prop
 
         {draft && (
           <p className="mt-4 rounded bg-amber-50 p-3 text-sm text-amber-800">
-            Draft: fill in the items in [square brackets] and have this page
-            reviewed before launch.
+            Draft: the return and refund timeframes have not yet been
+            finalized. Please review and complete this policy before
+            publishing it as final.
           </p>
         )}
 

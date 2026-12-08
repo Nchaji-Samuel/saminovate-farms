@@ -1,9 +1,14 @@
-
-import Link from "next/link";
+﻿import Link from "next/link";
 import type { Product } from "@/lib/products";
 import SafeImage from "./SafeImage";
 
-export default function ProductCard({ product }: { product: Product }) {
+export default function ProductCard({
+  product,
+  variant = "carousel",
+}: {
+  product: Product;
+  variant?: "grid" | "carousel";
+}) {
   const {
     id,
     name,
@@ -30,19 +35,28 @@ export default function ProductCard({ product }: { product: Product }) {
     ?.slice()
     .sort((a, b) => (a.position ?? 0) - (b.position ?? 0))[0];
 
-  const imageSrc =
-    firstImage?.url || `/images/products/${id}.jpg`;
+  const imageSrc = firstImage?.url || "";
+
+  const cardWidth =
+    variant === "grid"
+      ? "w-full max-w-[192px]"
+      : "w-[min(44vw,192px)]";
+
+  const imageSizes =
+    variant === "grid"
+      ? "(min-width: 1280px) 192px, (min-width: 640px) 30vw, 45vw"
+      : "(max-width: 640px) 44vw, 192px";
 
   return (
     <Link
       href={`/products/${id}`}
-      className="group block w-[min(44vw,192px)] min-w-0 shrink-0 snap-start overflow-hidden rounded-lg bg-white text-gray-900 shadow-sm transition-shadow hover:shadow-lg"
+      className={`group block ${cardWidth} min-w-0 shrink-0 snap-start overflow-hidden rounded-lg bg-white text-gray-900 shadow-sm transition-shadow hover:shadow-lg`}
     >
       <div className="relative aspect-square w-full overflow-hidden bg-gray-100">
         <SafeImage
           src={imageSrc}
           alt={firstImage?.alt || name}
-          sizes="(max-width: 640px) 44vw, 192px"
+          sizes={imageSizes}
           priority={id === 1}
           fallback={
             <div
@@ -73,31 +87,31 @@ export default function ProductCard({ product }: { product: Product }) {
         </p>
       )}
 
-      <div className="p-2.5 sm:p-3">
-        <h3 className="line-clamp-2 min-h-10 text-xs font-medium leading-5 sm:text-sm">
+      <div className="min-w-0 p-2.5 sm:p-3">
+        <h3 className="line-clamp-2 min-h-10 break-words text-xs font-medium leading-5 sm:text-sm">
           {name}
         </h3>
 
         {rating !== undefined && (
           <p className="mt-1 text-xs text-gray-500">
-            <span className="text-amber-500">★</span>{" "}
+            <span className="text-amber-500">{"\u2605"}</span>{" "}
             {rating}
             {reviews !== undefined && ` (${reviews})`}
           </p>
         )}
 
         <p className="mt-2 break-words text-base font-bold text-gray-900 sm:text-lg">
-          GH₵{price.toLocaleString("en-GH")}
+          {"GH\u20B5"}{price.toLocaleString("en-GH")}
         </p>
 
         {hasDiscount && (
           <>
             <p className="text-xs text-gray-500 line-through">
-              GH₵{oldPrice.toLocaleString("en-GH")}
+              {"GH\u20B5"}{oldPrice.toLocaleString("en-GH")}
             </p>
 
-            <p className="mt-1 text-xs font-bold text-green-700">
-              You save GH₵{savings.toLocaleString("en-GH")}
+            <p className="mt-1 break-words text-xs font-bold text-green-700">
+              You save {"GH\u20B5"}{savings.toLocaleString("en-GH")}
             </p>
           </>
         )}

@@ -1,4 +1,4 @@
-
+﻿
 import Link from "next/link";
 import { Suspense } from "react";
 import { connection } from "next/server";
@@ -6,12 +6,15 @@ import { connection } from "next/server";
 import {
   allProducts,
   categories,
+  type Category as StoreCategory,
   type Product as StoreProduct,
 } from "@/lib/products";
 
 import ProductGrid from "@/components/ProductGrid";
 import { connectDB } from "@/lib/db";
 import { Product as ProductModel } from "@/lib/models/Product";
+import { Category as CategoryModel } from "@/lib/models/Category";
+import { ensureDefaultCategories } from "@/lib/categories";
 
 export const metadata = {
   title: "All Products | Saminovate Farms",
@@ -21,40 +24,48 @@ export const metadata = {
 
 async function getProducts(): Promise<StoreProduct[]> {
   let databaseProducts: StoreProduct[] = [];
+  const databaseIds = new Set<number>();
 
   try {
     await connectDB();
 
-    const records = await ProductModel.find({
-      status: "active",
-    })
+    // Load every database record so archived and inactive
+    // products cannot reappear through the demo catalogue.
+    const records = await ProductModel.find({})
       .sort({ createdAt: -1 })
       .lean();
 
-    databaseProducts = records.map((product) => ({
-      id: Number(product.id),
-      name: product.name,
-      price: Number(product.price),
-      category: product.category,
-      emoji: product.emoji || "📦",
-      rating: Number(product.rating ?? 0),
-      reviews: Number(product.reviews ?? 0),
-      stock: Number(product.stock ?? 0),
+    for (const record of records) {
+      databaseIds.add(Number(record.id));
+    }
 
-      ...(typeof product.oldPrice === "number"
-        ? { oldPrice: product.oldPrice }
-        : {}),
+    // Only active database products appear on the storefront.
+    databaseProducts = records
+      .filter((product) => product.status === "active")
+      .map((product) => ({
+        id: Number(product.id),
+        name: product.name,
+        price: Number(product.price),
+        category: product.category,
+        emoji: product.emoji || "📦",
+        rating: Number(product.rating ?? 0),
+        reviews: Number(product.reviews ?? 0),
+        stock: Number(product.stock ?? 0),
 
-      images: (product.images ?? []).map((image) => ({
-        url: image.url,
-        ...(image.alt ? { alt: image.alt } : {}),
-        source: image.source,
-        ...(image.publicId
-          ? { publicId: image.publicId }
+        ...(typeof product.oldPrice === "number"
+          ? { oldPrice: product.oldPrice }
           : {}),
-        position: Number(image.position ?? 0),
-      })),
-    }));
+
+        images: (product.images ?? []).map((image) => ({
+          url: image.url,
+          ...(image.alt ? { alt: image.alt } : {}),
+          source: image.source,
+          ...(image.publicId
+            ? { publicId: image.publicId }
+            : {}),
+          position: Number(image.position ?? 0),
+        })),
+      }));
   } catch (error) {
     console.error(
       "Could not load database products:",
@@ -62,12 +73,8 @@ async function getProducts(): Promise<StoreProduct[]> {
     );
   }
 
-  // Combine database products with demo products
-  // without duplicating products that share the same ID.
-  const databaseIds = new Set(
-    databaseProducts.map((product) => product.id)
-  );
-
+  // Demo products are used only when their IDs do not exist
+  // in the database at all.
   return [
     ...databaseProducts,
     ...allProducts.filter(
@@ -76,11 +83,42 @@ async function getProducts(): Promise<StoreProduct[]> {
   ];
 }
 
+async function getStoreCategories(): Promise<StoreCategory[]> {
+  try {
+    await connectDB();
+    await ensureDefaultCategories();
+
+    const records = await CategoryModel.find({
+      type: "product",
+      isActive: true,
+    })
+      .sort({ sortOrder: 1, name: 1 })
+      .lean();
+
+    return records.map((category) => ({
+      slug: category.slug,
+      name: category.name,
+      tagline: category.tagline ?? "",
+      emoji: category.emoji || "📦",
+      color: category.color || "bg-slate-700",
+    }));
+  } catch (error) {
+    console.error(
+      "Could not load database categories:",
+      error
+    );
+
+    return categories;
+  }
+}
 async function ProductsPageContent() {
   // Keep runtime database access inside Suspense.
   await connection();
 
-  const products = await getProducts();
+  const [products, storeCategories] = await Promise.all([
+    getProducts(),
+    getStoreCategories(),
+  ]);
 
   return (
     <main className="min-h-screen min-w-0 bg-gray-50">
@@ -145,7 +183,7 @@ async function ProductsPageContent() {
               All Products
             </Link>
 
-            {categories.map((category) => (
+            {storeCategories.map((category) => (
               <Link
                 key={category.slug}
                 href={`/category/${category.slug}`}

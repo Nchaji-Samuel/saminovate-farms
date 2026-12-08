@@ -128,7 +128,7 @@ const productSchema = new Schema(
 
     emoji: {
       type: String,
-      default: "ðŸ›ï¸",
+      default: "\u{1F6D2}",
     },
 
     price: {
@@ -165,6 +165,23 @@ const productSchema = new Schema(
       type: String,
       enum: ["active", "inactive", "archived"],
       default: "active",
+      index: true,
+    },
+        featured: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+
+    trending: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+
+    topSelling: {
+      type: Boolean,
+      default: false,
       index: true,
     },
 

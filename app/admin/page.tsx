@@ -1,4 +1,3 @@
-
 import { Suspense } from "react";
 import { connection } from "next/server";
 import { redirect } from "next/navigation";
@@ -7,6 +6,9 @@ import { getAdminUser } from "@/lib/admin";
 import { connectDB } from "@/lib/db";
 import { Order } from "@/lib/models/Order";
 import AdminOrderActions from "@/components/AdminOrderActions";
+import AdminOrderTracking from "@/components/AdminOrderTracking";
+import AdminSalesChart from "@/components/AdminSalesChart";
+import { DataBundleOrder } from "@/lib/models/DataBundleOrder";
 
 export default function AdminDashboard() {
   return (
@@ -34,10 +36,62 @@ async function AdminDashboardContent() {
   }
 
   await connectDB();
+  // Build a 30-day daily revenue series from confirmed payments.
+  const chartEndDate = new Date();
+  const chartStartDate = new Date(chartEndDate);
+  chartStartDate.setDate(chartStartDate.getDate() - 29);
+  chartStartDate.setHours(0, 0, 0, 0);
+
+  const [storeSales, dataBundleSales] = await Promise.all([
+    Order.find({
+      paymentStatus: "paid",
+      paidAt: { $gte: chartStartDate, $lte: chartEndDate },
+    })
+      .select("total paidAt")
+      .lean(),
+
+    DataBundleOrder.find({
+      paymentStatus: "paid",
+      paidAt: { $gte: chartStartDate, $lte: chartEndDate },
+    })
+      .select("total paidAt")
+      .lean(),
+  ]);
+
+  const salesByDay = new Map<string, number>();
+
+  for (let day = 0; day < 30; day++) {
+    const date = new Date(chartStartDate);
+    date.setDate(date.getDate() + day);
+    salesByDay.set(date.toISOString().slice(0, 10), 0);
+  }
+
+  for (const sale of [...storeSales, ...dataBundleSales]) {
+    if (!sale.paidAt) continue;
+
+    const key = new Date(sale.paidAt).toISOString().slice(0, 10);
+
+    if (salesByDay.has(key)) {
+      salesByDay.set(
+        key,
+        (salesByDay.get(key) ?? 0) + sale.total
+      );
+    }
+  }
+
+  const salesChartPoints = Array.from(salesByDay.entries()).map(
+    ([dateKey, revenue]) => ({
+      label: new Date(`${dateKey}T00:00:00.000Z`).toLocaleDateString(
+        "en-GH",
+        { day: "numeric", month: "short", timeZone: "UTC" }
+      ),
+      revenue,
+    })
+  );
 
   const orders = await Order.find({})
     .select(
-      "customerName customerEmail customerPhone deliveryAddress deliveryRegion deliveryDistrict total currency paymentStatus inventoryDeducted inventoryReviewRequired orderStatus createdAt"
+      "customerName customerEmail customerPhone deliveryAddress deliveryRegion deliveryDistrict total currency paymentStatus inventoryDeducted inventoryReviewRequired orderStatus createdAt trackingLocation estimatedDeliveryAt trackingHistory"
     )
     .sort({ createdAt: -1 })
     .limit(50)
@@ -84,7 +138,7 @@ async function AdminDashboardContent() {
         </p>
       </div>
 
-      <section className="mb-10 grid gap-4 sm:grid-cols-2">
+      <section className="mb-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
         <a
           href="/admin/products"
           className="rounded-xl border border-gray-200 p-5 transition hover:border-orange-500 hover:bg-orange-50"
@@ -98,7 +152,7 @@ async function AdminDashboardContent() {
           </p>
 
           <span className="mt-3 inline-block text-sm font-semibold text-orange-700">
-            Manage Products →
+            Manage Products {"\u2192"}
           </span>
         </a>
 
@@ -115,7 +169,56 @@ async function AdminDashboardContent() {
           </p>
 
           <span className="mt-3 inline-block text-sm font-semibold text-orange-700">
-            Manage Homepage Images →
+            Manage Homepage Images {"\u2192"}
+          </span>
+        </a>
+
+        <a
+          href="/admin/footer"
+          className="rounded-xl border border-gray-200 p-5 transition hover:border-orange-500 hover:bg-orange-50"
+        >
+          <h2 className="font-semibold text-gray-900">
+            Footer Settings
+          </h2>
+
+          <p className="mt-2 text-sm text-gray-600">
+            Edit store contact details and footer links.
+          </p>
+
+          <span className="mt-3 inline-block text-sm font-semibold text-orange-700">
+            Manage Footer {"\u2192"}
+          </span>
+        </a>
+        <a
+          href="/admin/returns-policy"
+          className="rounded-xl border border-gray-200 p-5 transition hover:border-orange-500 hover:bg-orange-50"
+        >
+          <h2 className="font-semibold text-gray-900">
+            Returns Policy
+          </h2>
+
+          <p className="mt-2 text-sm text-gray-600">
+            Edit return conditions, exclusions and refund information customers see.
+          </p>
+
+          <span className="mt-3 inline-block text-sm font-semibold text-orange-700">
+            Manage Returns Policy {"\u2192"}
+          </span>
+        </a>
+        <a
+          href="/admin/categories"
+          className="rounded-xl border border-gray-200 p-5 transition hover:border-orange-500 hover:bg-orange-50"
+        >
+          <h2 className="font-semibold text-gray-900">
+            Category Management
+          </h2>
+
+          <p className="mt-2 text-sm text-gray-600">
+            Add, edit and organize your product and service categories.
+          </p>
+
+          <span className="mt-3 inline-block text-sm font-semibold text-orange-700">
+            Manage Categories {"\u2192"}
           </span>
         </a>
       </section>
@@ -159,10 +262,12 @@ async function AdminDashboardContent() {
             Revenue from recent orders
           </p>
           <p className="mt-2 text-2xl font-bold">
-            GH₵{totalRevenue.toFixed(2)}
+            GHC {totalRevenue.toLocaleString("en-GH", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
           </p>
         </div>
       </section>
+
+      <AdminSalesChart points={salesChartPoints} />
 
       <section className="mt-10">
         <h2 className="mb-4 text-xl font-semibold">
@@ -267,6 +372,20 @@ async function AdminDashboardContent() {
                         inventoryDeducted={order.inventoryDeducted}
                         inventoryReviewRequired={
                           order.inventoryReviewRequired
+                        }
+                      />
+
+                      <AdminOrderTracking
+                        orderId={String(order._id)}
+                        orderStatus={order.orderStatus}
+                        paymentStatus={order.paymentStatus}
+                        trackingLocation={order.trackingLocation ?? ""}
+                        estimatedDeliveryAt={
+                          order.estimatedDeliveryAt
+                            ? new Date(
+                                order.estimatedDeliveryAt
+                              ).toISOString()
+                            : null
                         }
                       />
                     </td>

@@ -20,7 +20,7 @@ const tiles = [
     text: "Today only",
     href: "/deals",
     color: "bg-red-600",
-    emoji: "⚡",
+    emoji: "\u26A1",
   },
   {
     key: "farm-fresh",
@@ -28,7 +28,7 @@ const tiles = [
     text: "Straight from farms",
     href: "/category/farm-groceries",
     color: "bg-green-700",
-    emoji: "🌾",
+    emoji: "\u{1F33E}",
   },
   {
     key: "delivery-info",
@@ -36,7 +36,7 @@ const tiles = [
     text: "How we deliver",
     href: "/delivery",
     color: "bg-teal-600",
-    emoji: "📦",
+    emoji: "\u{1F4E6}",
   },
   {
     key: "call-to-order",
@@ -44,7 +44,7 @@ const tiles = [
     text: SITE.phone,
     href: "/contact",
     color: "bg-pink-600",
-    emoji: "☎️",
+    emoji: "\u260E\uFE0F",
   },
   {
     key: "returns",
@@ -52,7 +52,7 @@ const tiles = [
     text: "Easy and clear",
     href: "/returns",
     color: "bg-orange-600",
-    emoji: "↩️",
+    emoji: "\u21A9\uFE0F",
   },
   {
     key: "gift-ideas",
@@ -60,7 +60,7 @@ const tiles = [
     text: "For every budget",
     href: "/category/fashion",
     color: "bg-purple-600",
-    emoji: "🎁",
+    emoji: "\u{1F381}",
   },
 ];
 
@@ -101,6 +101,7 @@ export default function PromoTiles({
                     alt={uploadedImage.alt || tile.title}
                     sizes="(min-width: 1024px) 16vw, (min-width: 640px) 33vw, 50vw"
                     className="absolute inset-0"
+                    priority={tile.key === "delivery-info"}
                     fallback={null}
                   />
 

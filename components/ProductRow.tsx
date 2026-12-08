@@ -67,7 +67,7 @@ export default function ProductRow({
           href={href}
           className={`shrink-0 rounded-full px-3 py-2 text-xs font-semibold transition-opacity hover:opacity-90 sm:px-4 sm:text-sm ${s.button}`}
         >
-          See All →
+          {"See All \u2192"}
         </Link>
       </div>
 

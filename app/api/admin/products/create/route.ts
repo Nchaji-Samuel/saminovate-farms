@@ -1,32 +1,41 @@
 
 import mongoose from "mongoose";
-import { NextRequest, NextResponse } from "next/server";
+import {
+  connection,
+  NextRequest,
+  NextResponse,
+} from "next/server";
 
 import { connectDB } from "@/lib/db";
 import { getAdminUser } from "@/lib/admin";
 import { Product } from "@/lib/models/Product";
+import { Category } from "@/lib/models/Category";
 import { Counter } from "@/lib/models/Counter";
-import { isSameOrigin } from "@/lib/security";
+import {
+  clientIp,
+  isSameOrigin,
+} from "@/lib/security";
 import { rateLimit } from "@/lib/rateLimit";
 import { REGIONS } from "@/lib/delivery";
 import { getDistrictsForRegion } from "@/lib/data/ghana-districts";
 
-const allowedCategories = [
-  "phones-tablets",
-  "appliances",
-  "health-beauty",
-  "tvs-audio",
-  "computing",
-  "electronics",
-  "farm-groceries",
-  "home-office",
-  "fashion",
-  "kids-babies",
-  "sports-fitness",
-  "auto-mobiles",
-] as const;
+const MAX_BODY_SIZE = 16 * 1024;
+const MAX_PRICE = 1_000_000_000;
+const MAX_STOCK = 1_000_000;
 
 const allowedRegions = REGIONS.map((region) => region.name);
+
+const ALLOWED_FIELDS = new Set([
+  "name",
+  "description",
+  "category",
+  "price",
+  "oldPrice",
+  "stock",
+  "status",
+  "deliveryRegions",
+  "deliveryDistricts",
+]);
 
 type ProductStatus = "active" | "inactive" | "archived";
 
@@ -34,6 +43,108 @@ type DeliveryDistrict = {
   region: string;
   districts: string[];
 };
+
+const CACHE_HEADERS = {
+  "Cache-Control": "no-store, no-cache, must-revalidate",
+  Pragma: "no-cache",
+  Expires: "0",
+};
+
+function jsonResponse(
+  body: Record<string, unknown>,
+  status = 200
+) {
+  return NextResponse.json(body, {
+    status,
+    headers: CACHE_HEADERS,
+  });
+}
+
+async function readRequestBody(
+  request: NextRequest
+): Promise<unknown> {
+  const contentLength = request.headers.get("content-length");
+
+  if (contentLength !== null) {
+    if (!/^\d+$/.test(contentLength)) {
+      throw new Error("INVALID_CONTENT_LENGTH");
+    }
+
+    const size = Number(contentLength);
+
+    if (
+      !Number.isSafeInteger(size) ||
+      size > MAX_BODY_SIZE
+    ) {
+      throw new Error("BODY_TOO_LARGE");
+    }
+  }
+
+  const contentType = request.headers
+    .get("content-type")
+    ?.split(";")[0]
+    .trim()
+    .toLowerCase();
+
+  if (contentType !== "application/json") {
+    throw new Error("INVALID_CONTENT_TYPE");
+  }
+
+  if (!request.body) {
+    throw new Error("EMPTY_BODY");
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalSize = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+
+      if (done) break;
+
+      totalSize += value.byteLength;
+
+      if (totalSize > MAX_BODY_SIZE) {
+        await reader.cancel();
+        throw new Error("BODY_TOO_LARGE");
+      }
+
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (totalSize === 0) {
+    throw new Error("EMPTY_BODY");
+  }
+
+  const bytes = new Uint8Array(totalSize);
+  let offset = 0;
+
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  let text: string;
+
+  try {
+    text = new TextDecoder("utf-8", {
+      fatal: true,
+    }).decode(bytes);
+  } catch {
+    throw new Error("INVALID_ENCODING");
+  }
+
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new Error("INVALID_JSON");
+  }
+}
 
 function isValidText(
   value: unknown,
@@ -94,7 +205,6 @@ function validateDeliveryDistricts(
     });
   }
 
-  // Every selected delivery region must have district coverage.
   if (
     deliveryRegions.some((region) => !seenRegions.has(region))
   ) {
@@ -105,67 +215,131 @@ function validateDeliveryDistricts(
 }
 
 export async function POST(request: NextRequest) {
+  // Ensure request-specific APIs are evaluated dynamically.
+  await connection();
+
   try {
-    // Verify that the request comes from our own website.
     if (!isSameOrigin(request)) {
-      return NextResponse.json(
+      return jsonResponse(
         {
           success: false,
           message: "Invalid request origin.",
         },
-        { status: 403 }
+        403
       );
     }
 
-    // Verify administrator access.
     const admin = await getAdminUser();
 
     if (!admin) {
-      return NextResponse.json(
+      return jsonResponse(
         {
           success: false,
           message: "Administrator access required.",
         },
-        { status: 403 }
+        403
       );
     }
 
-    // Limit product creation requests.
-    const allowed = await rateLimit(
-      `admin-product-create:${admin.id}`,
+    if (!mongoose.isValidObjectId(admin.id)) {
+      return jsonResponse(
+        {
+          success: false,
+          message: "Invalid administrator account.",
+        },
+        403
+      );
+    }
+
+    const limit = rateLimit(
+      `admin-product-create:${admin.id}:${clientIp(request)}`,
       10,
-      60
+      60_000
     );
 
-    if (!allowed) {
+    if (!limit.ok) {
       return NextResponse.json(
         {
           success: false,
           message:
             "Too many product creation attempts. Please try again later.",
         },
-        { status: 429 }
+        {
+          status: 429,
+          headers: {
+            ...CACHE_HEADERS,
+            "Retry-After": String(limit.retryAfter),
+          },
+        }
       );
     }
 
-    // Read and validate the submitted information.
-    const body: unknown = await request.json();
+    let body: unknown;
+
+    try {
+      body = await readRequestBody(request);
+    } catch (error) {
+      const reason =
+        error instanceof Error ? error.message : "";
+
+      if (reason === "BODY_TOO_LARGE") {
+        return jsonResponse(
+          {
+            success: false,
+            message: "Request body is too large.",
+          },
+          413
+        );
+      }
+
+      if (reason === "INVALID_CONTENT_TYPE") {
+        return jsonResponse(
+          {
+            success: false,
+            message: "Content-Type must be application/json.",
+          },
+          415
+        );
+      }
+
+      return jsonResponse(
+        {
+          success: false,
+          message: "Invalid or incomplete request body.",
+        },
+        400
+      );
+    }
 
     if (
       !body ||
       typeof body !== "object" ||
       Array.isArray(body)
     ) {
-      return NextResponse.json(
+      return jsonResponse(
         {
           success: false,
           message: "Invalid product information.",
         },
-        { status: 400 }
+        400
       );
     }
 
     const data = body as Record<string, unknown>;
+
+    if (
+      Object.keys(data).some(
+        (field) => !ALLOWED_FIELDS.has(field)
+      )
+    ) {
+      return jsonResponse(
+        {
+          success: false,
+          message: "The request contains unsupported fields.",
+        },
+        400
+      );
+    }
 
     const name = data.name;
     const description = data.description ?? "";
@@ -175,118 +349,109 @@ export async function POST(request: NextRequest) {
     const stock = data.stock;
     const status = data.status ?? "active";
 
-    // Validate product name.
     if (!isValidText(name, 200)) {
-      return NextResponse.json(
+      return jsonResponse(
         {
           success: false,
           message: "Enter a valid product name.",
         },
-        { status: 400 }
+        400
       );
     }
 
-    // Validate description.
     if (
       typeof description !== "string" ||
-      description.length > 5000
+      description.trim().length > 5000
     ) {
-      return NextResponse.json(
+      return jsonResponse(
         {
           success: false,
           message: "Product description is too long or invalid.",
         },
-        { status: 400 }
+        400
       );
     }
 
-    // Validate category.
     if (
       typeof category !== "string" ||
-      !allowedCategories.includes(
-        category as (typeof allowedCategories)[number]
-      )
+      !/^[a-z0-9-]{1,80}$/.test(category)
     ) {
-      return NextResponse.json(
+      return jsonResponse(
         {
           success: false,
           message: "Select a valid product category.",
         },
-        { status: 400 }
+        400
       );
     }
 
-    // Validate current selling price.
     if (
       typeof price !== "number" ||
       !Number.isFinite(price) ||
-      price < 0
+      price < 0 ||
+      price > MAX_PRICE
     ) {
-      return NextResponse.json(
+      return jsonResponse(
         {
           success: false,
           message: "Enter a valid product price.",
         },
-        { status: 400 }
+        400
       );
     }
 
-    // Validate promotional/reference price.
     if (
       oldPrice !== undefined &&
       oldPrice !== null &&
       (
         typeof oldPrice !== "number" ||
         !Number.isFinite(oldPrice) ||
-        oldPrice <= price
+        oldPrice <= price ||
+        oldPrice > MAX_PRICE
       )
     ) {
-      return NextResponse.json(
+      return jsonResponse(
         {
           success: false,
           message:
-            "Old price must be greater than the current selling price.",
+            "Old price must be greater than the current selling price and within the allowed price limit.",
         },
-        { status: 400 }
+        400
       );
     }
 
-    // Validate available stock.
     if (
       typeof stock !== "number" ||
-      !Number.isInteger(stock) ||
-      stock < 0
+      !Number.isSafeInteger(stock) ||
+      stock < 0 ||
+      stock > MAX_STOCK
     ) {
-      return NextResponse.json(
+      return jsonResponse(
         {
           success: false,
           message: "Enter a valid whole-number stock quantity.",
         },
-        { status: 400 }
+        400
       );
     }
 
-    // Validate product status.
     if (
       status !== "active" &&
       status !== "inactive" &&
       status !== "archived"
     ) {
-      return NextResponse.json(
+      return jsonResponse(
         {
           success: false,
           message: "Invalid product status.",
         },
-        { status: 400 }
+        400
       );
     }
 
     const productStatus: ProductStatus = status;
 
-    // Validate delivery regions.
-    // Older clients that do not submit regions default to nationwide delivery.
     const submittedRegions = data.deliveryRegions;
-
     let deliveryRegions: string[] = [...allowedRegions];
 
     if (submittedRegions !== undefined) {
@@ -300,21 +465,19 @@ export async function POST(request: NextRequest) {
         ) ||
         new Set(submittedRegions).size !== submittedRegions.length
       ) {
-        return NextResponse.json(
+        return jsonResponse(
           {
             success: false,
             message:
               "Select at least one valid delivery region. Duplicate or invalid regions are not allowed.",
           },
-          { status: 400 }
+          400
         );
       }
 
       deliveryRegions = submittedRegions as string[];
     }
 
-    // Validate delivery districts when supplied.
-    // Missing deliveryDistricts preserves legacy region-wide delivery.
     let deliveryDistricts: DeliveryDistrict[] = [];
 
     if (data.deliveryDistricts !== undefined) {
@@ -324,33 +487,39 @@ export async function POST(request: NextRequest) {
       );
 
       if (!validatedDistricts) {
-        return NextResponse.json(
+        return jsonResponse(
           {
             success: false,
             message:
               "Select at least one valid district for every selected delivery region. Duplicate or invalid districts are not allowed.",
           },
-          { status: 400 }
+          400
         );
       }
 
       deliveryDistricts = validatedDistricts;
     }
 
-    // Connect to MongoDB.
     await connectDB();
 
-    if (!mongoose.isValidObjectId(admin.id)) {
-      return NextResponse.json(
+    const activeCategory = await Category.findOne({
+      slug: category,
+      isActive: true,
+    })
+      .select("_id")
+      .lean();
+
+    if (!activeCategory) {
+      return jsonResponse(
         {
           success: false,
-          message: "Invalid administrator account.",
+          message:
+            "This category is unavailable. Select an active category.",
         },
-        { status: 403 }
+        400
       );
     }
 
-    // Find the highest existing product ID.
     const highestProduct = await Product.findOne({})
       .sort({ id: -1 })
       .select("id")
@@ -358,7 +527,13 @@ export async function POST(request: NextRequest) {
 
     const minimumSequence = highestProduct?.id ?? 0;
 
-    // Initialise the counter if it does not exist.
+    if (
+      !Number.isSafeInteger(minimumSequence) ||
+      minimumSequence < 0
+    ) {
+      throw new Error("Existing product ID sequence is invalid.");
+    }
+
     await Counter.updateOne(
       { _id: "product" },
       {
@@ -369,7 +544,6 @@ export async function POST(request: NextRequest) {
       { upsert: true }
     );
 
-    // Ensure the counter is not behind existing product IDs.
     await Counter.updateOne(
       { _id: "product" },
       {
@@ -379,7 +553,6 @@ export async function POST(request: NextRequest) {
       }
     );
 
-    // Atomically generate the next product ID.
     const counter = await Counter.findOneAndUpdate(
       { _id: "product" },
       {
@@ -392,11 +565,14 @@ export async function POST(request: NextRequest) {
       }
     );
 
-    if (!counter) {
-      throw new Error("Unable to generate a product ID.");
+    if (
+      !counter ||
+      !Number.isSafeInteger(counter.sequence) ||
+      counter.sequence < 1
+    ) {
+      throw new Error("Unable to generate a valid product ID.");
     }
 
-    // Create the new product.
     const product = new Product({
       id: counter.sequence,
       name: name.trim(),
@@ -410,7 +586,7 @@ export async function POST(request: NextRequest) {
       status: productStatus,
       deliveryRegions,
       deliveryDistricts,
-      emoji: "📦",
+      emoji: "\u{1F4E6}",
       images: [],
       specifications: [],
       collections: [],
@@ -420,8 +596,7 @@ export async function POST(request: NextRequest) {
 
     await product.save();
 
-    // Return the newly created product.
-    return NextResponse.json(
+    return jsonResponse(
       {
         success: true,
         message: "Product created successfully.",
@@ -438,22 +613,20 @@ export async function POST(request: NextRequest) {
           images: product.images,
         },
       },
-      {
-        status: 201,
-        headers: {
-          "Cache-Control": "no-store",
-        },
-      }
+      201
     );
   } catch (error) {
-    console.error("Admin product creation error:", error);
+    console.error(
+      "Admin product creation error:",
+      error instanceof Error ? error.message : "Unknown error"
+    );
 
-    return NextResponse.json(
+    return jsonResponse(
       {
         success: false,
         message: "Unable to create product. Please try again.",
       },
-      { status: 500 }
+      500
     );
   }
 }

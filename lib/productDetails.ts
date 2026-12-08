@@ -10,16 +10,6 @@ export type ProductDetails = {
   returnable: boolean;
 };
 
-// When you add photos for a product, list how many here.
-// Example: 15: 3 means public/images/products/15.jpg, 15-2.jpg and 15-3.jpg exist.
-export const PRODUCT_IMAGES: Record<number, number> = {};
-
-export function imageUrls(id: number): string[] {
-  const count = PRODUCT_IMAGES[id] ?? 0;
-  return Array.from({ length: count }, (_, i) =>
-    i === 0 ? `/images/products/${id}.jpg` : `/images/products/${id}-${i + 1}.jpg`
-  );
-}
 
 type Template = { weight: number; intro: string; features: string[] };
 

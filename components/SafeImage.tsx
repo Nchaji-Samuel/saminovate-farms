@@ -1,5 +1,4 @@
-
-"use client";
+﻿"use client";
 
 import Image from "next/image";
 import { useState, type ReactNode } from "react";
@@ -25,7 +24,7 @@ export default function SafeImage({
 }: Props) {
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
 
-  if (failedSrc === src) {
+  if (!src || failedSrc === src) {
     return <>{fallback}</>;
   }
 
@@ -36,9 +35,9 @@ export default function SafeImage({
       fill
       sizes={sizes}
       priority={priority}
-      loading={priority ? "eager" : "lazy"}
       onError={() => setFailedSrc(src)}
       className={`object-${fit} ${className}`}
+      style={{ width: "100%", height: "100%" }}
     />
   );
 }

@@ -60,3 +60,6 @@ credentials/
 *.log
 # Local Netlify folder
 .netlify
+
+# Timestamped local backups
+*.backup-*

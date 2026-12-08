@@ -1,41 +1,50 @@
-import InfoPage from "@/components/InfoPage";
+﻿import InfoPage from "@/components/InfoPage";
+import { getReturnsPolicy } from "@/lib/returns-policy";
 
-export default function ReturnsPage() {
+export default async function ReturnsPage() {
+  const policy = await getReturnsPolicy();
+
+  const draft =
+    !policy.returnWindowDays.trim() ||
+    !policy.refundProcessingDays.trim();
+
   return (
-    <InfoPage
-      title="Returns & refunds"
-      intro="Our policy if something is not right."
-      draft
-    >
-      <h2>When you can return an item</h2>
-      <ul>
-        <li>The item arrived damaged or faulty.</li>
-        <li>You received the wrong item.</li>
-        <li>The item is different from its description.</li>
-      </ul>
-      <p>Please contact us within [number] days of delivery.</p>
+    <InfoPage title={policy.title} intro={policy.intro} draft={draft}>
+      <h2>{policy.returnSectionHeading}</h2>
 
-      <h2>Items we cannot take back</h2>
+      <ul>
+        {policy.returnReasons.map((reason, index) => (
+          <li key={index}>{reason}</li>
+        ))}
+      </ul>
+
       <p>
-        For hygiene and freshness reasons, perishable goods, live animals and
-        opened personal-care items cannot be returned unless they arrived
-        damaged, spoiled or incorrect. Please report this on the day of delivery
-        with a photo.
+        {policy.returnWindowDays
+          ? `Please contact us within ${policy.returnWindowDays} days of delivery.`
+          : "The return reporting period has not yet been set."}
       </p>
 
-      <h2>How to return</h2>
+      <h2>{policy.excludedSectionHeading}</h2>
+      <p>{policy.excludedItemsText}</p>
+
+      {policy.excludedReportText && <p>{policy.excludedReportText}</p>}
+
+      <h2>{policy.howToReturnHeading}</h2>
+
       <ul>
         <li>
-          Contact us on the <a href="/contact">Contact page</a> with your order
-          number and a short description.
+          {policy.contactInstruction}{" "}
+          <a href="/contact">Contact page</a>.
         </li>
-        <li>We will tell you how to send the item back or arrange collection.</li>
+        <li>{policy.returnInstruction}</li>
       </ul>
 
-      <h2>Refunds</h2>
+      <h2>{policy.refundsHeading}</h2>
+
       <p>
-        Approved refunds are paid back to the original payment method within
-        [number] working days.
+        {policy.refundProcessingDays
+          ? `Approved refunds are paid back to the original payment method within ${policy.refundProcessingDays} working days.`
+          : "The refund processing period has not yet been set."}
       </p>
     </InfoPage>
   );

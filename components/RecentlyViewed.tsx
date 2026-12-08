@@ -1,8 +1,7 @@
-
 "use client";
 
-import { useSyncExternalStore } from "react";
-import { allProducts, type Product } from "@/lib/products";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import type { Product } from "@/lib/products";
 import { getRecentIds } from "@/lib/recent";
 import ProductCard from "./ProductCard";
 
@@ -38,12 +37,20 @@ function subscribeToRecent(callback: () => void) {
   };
 }
 
+type ProductsApiResponse = {
+  success: boolean;
+  products?: Product[];
+  error?: string;
+};
+
 export default function RecentlyViewed() {
   const snapshot = useSyncExternalStore(
     subscribeToRecent,
     getRecentSnapshot,
     getServerSnapshot
   );
+
+  const [products, setProducts] = useState<Record<number, Product>>({});
 
   let ids: number[] = [];
 
@@ -60,8 +67,57 @@ export default function RecentlyViewed() {
     ids = [];
   }
 
+  const idsKey = ids.join(",");
+
+  useEffect(() => {
+    let cancelled = false;
+
+    if (!idsKey) {
+      return;
+    }
+
+    async function loadProducts() {
+      try {
+        const response = await fetch(
+          `/api/products?ids=${encodeURIComponent(idsKey)}`,
+          { cache: "no-store" }
+        );
+
+        const data: ProductsApiResponse = await response.json();
+
+        if (!response.ok || !data.success) {
+          throw new Error(data.error || "Unable to load products.");
+        }
+
+        if (cancelled) return;
+
+        const productMap: Record<number, Product> = {};
+
+        for (const product of data.products ?? []) {
+          productMap[product.id] = product;
+        }
+
+        setProducts(productMap);
+      } catch (error) {
+        console.error("Recently viewed loading error:", error);
+
+        if (!cancelled) {
+          setProducts({});
+        }
+      }
+    }
+
+    void loadProducts();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [idsKey]);
+
+  // Preserve the user's actual viewing order (most recent first),
+  // and silently drop any product that no longer exists or is inactive.
   const items = ids
-    .map((id) => allProducts.find((product) => product.id === id))
+    .map((id) => products[id])
     .filter((product): product is Product => Boolean(product));
 
   if (items.length === 0) return null;

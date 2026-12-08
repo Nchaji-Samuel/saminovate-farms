@@ -26,7 +26,7 @@ const slides = [
     href: "/category/farm-groceries",
     bg: "bg-green-800",
     accentColor: "text-lime-300",
-    emoji: "🌽",
+    emoji: "\u{1F33D}",
   },
   {
     key: "hero-2",
@@ -38,7 +38,7 @@ const slides = [
     href: "/category/electronics",
     bg: "bg-zinc-900",
     accentColor: "text-orange-400",
-    emoji: "📱",
+    emoji: "\u{1F4F1}",
   },
   {
     key: "hero-3",
@@ -50,7 +50,7 @@ const slides = [
     href: "/category/fashion",
     bg: "bg-stone-800",
     accentColor: "text-amber-300",
-    emoji: "👟",
+    emoji: "\u{1F45F}",
   },
   {
     key: "hero-4",
@@ -62,7 +62,7 @@ const slides = [
     href: "/category/appliances",
     bg: "bg-slate-800",
     accentColor: "text-sky-300",
-    emoji: "🥤",
+    emoji: "\u{1F9FA}",
   },
 ];
 
@@ -108,10 +108,7 @@ export default function HeroCarousel({
     >
       <SafeImage
         key={uploadedImage?.imageUrl ?? index}
-        src={
-          uploadedImage?.imageUrl ||
-          `/images/banners/${index + 1}.jpg`
-        }
+        src={uploadedImage?.imageUrl || ""}
         alt={uploadedImage?.alt || ""}
         sizes="(min-width: 1280px) 1200px, 100vw"
         priority={index === 0}

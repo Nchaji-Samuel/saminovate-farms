@@ -12,7 +12,7 @@ import {
 
 import {
   getProductDetails,
-  imageUrls,
+
   ratingBreakdown,
 } from "@/lib/productDetails";
 
@@ -35,7 +35,7 @@ export function generateStaticParams() {
 }
 
 const money = (amount: number) =>
-  `GH₵ ${amount.toLocaleString("en-GH")}`;
+  `GH\u20B5 ${amount.toLocaleString("en-GH")}`;
 
 function Stars({ value }: { value: number }) {
   const full = Math.max(0, Math.min(5, Math.round(value)));
@@ -45,9 +45,9 @@ function Stars({ value }: { value: number }) {
       aria-label={`${value} out of 5 stars`}
       className="text-amber-500"
     >
-      {"★".repeat(full)}
+      {"\u2605".repeat(full)}
       <span className="text-gray-300">
-        {"★".repeat(5 - full)}
+        {"\u2605".repeat(5 - full)}
       </span>
     </span>
   );
@@ -77,13 +77,37 @@ async function ProductPageContent({
     id: productId,
   }).lean();
 
-  // Prevent inactive and archived database products
-  // from appearing on the public storefront.
+  // Show a helpful page when an existing product is inactive or archived.
   if (
     databaseProduct &&
     databaseProduct.status !== "active"
   ) {
-    notFound();
+    return (
+      <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col items-center justify-center px-4 py-20 text-center">
+        <div
+          aria-hidden="true"
+          className="mb-5 flex h-20 w-20 items-center justify-center rounded-full bg-gray-100 text-4xl"
+        >
+          📦
+        </div>
+
+        <h1 className="text-2xl font-bold text-gray-900 sm:text-3xl">
+          Product unavailable
+        </h1>
+
+        <p className="mt-3 max-w-lg text-gray-600">
+          Sorry, this product is no longer available in our store.
+          You can browse our shop to find other available products.
+        </p>
+
+        <Link
+          href="/products"
+          className="mt-7 inline-flex rounded-lg bg-green-700 px-6 py-3 font-semibold text-white transition hover:bg-green-800"
+        >
+          Browse available products
+        </Link>
+      </main>
+    );
   }
 
   // Start with the existing static product catalogue.
@@ -112,7 +136,7 @@ async function ProductPageContent({
 
       stock: databaseProduct.stock,
       category: databaseProduct.category,
-      emoji: databaseProduct.emoji || "📦",
+      emoji: databaseProduct.emoji || "\u{1F4E6}",
     };
   }
 
@@ -133,11 +157,8 @@ async function ProductPageContent({
       .sort((a, b) => a.position - b.position)
       .map((image) => image.url) ?? [];
 
-  // Fall back to existing local product images.
-  const galleryImages =
-    databaseImages.length > 0
-      ? databaseImages
-      : imageUrls(product.id);
+  // Use admin-managed product images; ProductGallery displays the emoji fallback when none exist.
+  const galleryImages = databaseImages;
 
   // Load specifications supplied through the admin dashboard.
   const databaseSpecifications =
@@ -163,14 +184,28 @@ async function ProductPageContent({
             : details.specs,
       };
 
-  // Related products currently come from the static catalogue.
-  const sameCategory = allProducts.filter(
+  // Exclude inactive and archived database products from related products.
+  const unavailableRelatedProducts = await ProductModel.find({
+    status: { $ne: "active" },
+  })
+    .select("id")
+    .lean();
+
+  const unavailableProductIds = new Set<number>(
+    unavailableRelatedProducts.map((item) => item.id)
+  );
+
+  const availableStaticProducts = allProducts.filter(
+    (item) => !unavailableProductIds.has(item.id)
+  );
+
+  const sameCategory = availableStaticProducts.filter(
     (item) =>
       item.category === product.category &&
       item.id !== product.id
   );
 
-  const otherProducts = allProducts.filter(
+  const otherProducts = availableStaticProducts.filter(
     (item) =>
       item.category !== product.category &&
       item.id !== product.id
@@ -479,7 +514,7 @@ async function ProductPageContent({
                           className="flex items-center gap-2"
                         >
                           <span className="w-8 shrink-0">
-                            {star} ★
+                            {star} {"\u2605"}
                           </span>
 
                           <span className="h-2 min-w-0 flex-1 overflow-hidden rounded bg-gray-200">

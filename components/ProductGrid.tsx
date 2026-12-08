@@ -18,7 +18,7 @@ export default function ProductGrid({
   return (
     <div className="grid min-w-0 grid-cols-2 justify-items-center gap-2.5 sm:grid-cols-3 sm:gap-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
       {products.map((product) => (
-        <ProductCard key={product.id} product={product} />
+        <ProductCard key={product.id} product={product} variant="grid" />
       ))}
     </div>
   );

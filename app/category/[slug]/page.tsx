@@ -12,7 +12,10 @@ import {
 
 import { connectDB } from "@/lib/db";
 import { Product as ProductModel } from "@/lib/models/Product";
+import { Category as CategoryModel } from "@/lib/models/Category";
+import { ensureDefaultCategories } from "@/lib/categories";
 import ProductGrid from "@/components/ProductGrid";
+import SafeImage from "@/components/SafeImage";
 
 export function generateStaticParams() {
   return categories.map((category) => ({
@@ -29,26 +32,36 @@ async function CategoryContent({
 
   const { slug } = await params;
 
-  const category = categories.find(
-    (item) => item.slug === slug
-  );
+  await connectDB();
+  await ensureDefaultCategories();
+
+  // Only active product categories are publicly accessible.
+  const category = await CategoryModel.findOne({
+    slug,
+    type: "product",
+    isActive: true,
+  }).lean();
 
   if (!category) {
     notFound();
   }
 
-  await connectDB();
-
-  // Load active products belonging to this category.
-  const databaseProducts = await ProductModel.find({
-    status: "active",
+  // Load every product assigned to this category so archived
+  // and inactive IDs cannot reappear as demo products.
+  const records = await ProductModel.find({
     category: slug,
   })
     .sort({ createdAt: -1 })
     .lean();
 
-  const databaseItems: StoreProduct[] = databaseProducts.map(
-    (product) => ({
+  const databaseIds = new Set<number>(
+    records.map((product) => Number(product.id))
+  );
+
+  // Only active database products should be displayed.
+  const databaseItems: StoreProduct[] = records
+    .filter((product) => product.status === "active")
+    .map((product) => ({
       id: product.id,
       name: product.name,
       price: product.price,
@@ -71,15 +84,16 @@ async function CategoryContent({
         publicId: image.publicId ?? undefined,
         position: image.position,
       })),
-    })
-  );
+    }));
 
-  // Start with demo products, then let database records replace
-  // products with matching IDs.
+  // Keep demo products only when their IDs do not exist in
+  // the database. Database records replace matching demo items.
   const mergedProducts = new Map<number, StoreProduct>();
 
   for (const product of allProducts.filter(
-    (item) => item.category === slug
+    (item) =>
+      item.category === slug &&
+      !databaseIds.has(item.id)
   )) {
     mergedProducts.set(product.id, product);
   }
@@ -90,6 +104,13 @@ async function CategoryContent({
 
   const items = Array.from(mergedProducts.values());
 
+  const storeCategory = {
+    name: category.name,
+    color: category.color || "bg-slate-700",
+    emoji: category.emoji || "📦",
+    imageUrl: category.imageUrl || "",
+  };
+
   return (
     <main className="mx-auto w-full max-w-7xl flex-1 space-y-6 p-4">
       <nav aria-label="Breadcrumb" className="text-sm text-gray-600">
@@ -98,16 +119,45 @@ async function CategoryContent({
         </Link>
         {" / "}
         <span className="text-gray-900">
-          {category.name}
+          {storeCategory.name}
         </span>
       </nav>
 
       <section
-        className={`flex items-center justify-between rounded-xl p-6 text-white ${category.color}`}
+        className={`relative flex items-center justify-between overflow-hidden rounded-xl p-6 text-white ${storeCategory.color}`}
       >
-        <div>
+        {storeCategory.imageUrl ? (
+          <SafeImage
+            src={storeCategory.imageUrl}
+            alt=""
+            sizes="(max-width: 640px) 100vw, 1200px"
+            className="absolute inset-0"
+            fallback={
+              <span
+                aria-hidden="true"
+                className="absolute inset-0 flex items-center justify-center text-6xl"
+              >
+                {storeCategory.emoji}
+              </span>
+            }
+          />
+        ) : (
+          <span
+            aria-hidden="true"
+            className="absolute inset-0 flex items-center justify-center text-6xl"
+          >
+            {storeCategory.emoji}
+          </span>
+        )}
+
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 bg-black/40"
+        />
+
+        <div className="relative z-10">
           <h1 className="text-3xl font-bold">
-            {category.name}
+            {storeCategory.name}
           </h1>
 
           <p className="mt-1 text-sm">
@@ -115,17 +165,12 @@ async function CategoryContent({
             {items.length === 1 ? "product" : "products"}
           </p>
         </div>
-
-        <span aria-hidden="true" className="text-6xl">
-          {category.emoji}
-        </span>
       </section>
 
       <ProductGrid products={items} />
     </main>
   );
 }
-
 export default function CategoryPage({
   params,
 }: {

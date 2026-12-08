@@ -17,24 +17,39 @@ class OrderStateError extends Error {
   }
 }
 
+function jsonResponse(
+  body: Record<string, unknown>,
+  status = 200,
+  headers?: HeadersInit
+) {
+  return NextResponse.json(body, {
+    status,
+    headers: {
+      "Cache-Control": "no-store, max-age=0",
+      Pragma: "no-cache",
+      ...headers,
+    },
+  });
+}
+
 export async function POST(request: NextRequest) {
   try {
     if (!isSameOrigin(request)) {
-      return NextResponse.json(
+      return jsonResponse(
         { success: false, message: "Request blocked." },
-        { status: 403 }
+        403
       );
     }
 
     const user = await getCurrentUser();
 
     if (!user) {
-      return NextResponse.json(
+      return jsonResponse(
         {
           success: false,
           message: "Please sign in to verify your order.",
         },
-        { status: 401 }
+        401
       );
     }
 
@@ -45,17 +60,15 @@ export async function POST(request: NextRequest) {
     );
 
     if (!limit.ok) {
-      return NextResponse.json(
+      return jsonResponse(
         {
           success: false,
           message:
             "Too many verification attempts. Please try again later.",
         },
+        429,
         {
-          status: 429,
-          headers: {
-            "Retry-After": String(limit.retryAfter),
-          },
+          "Retry-After": String(limit.retryAfter),
         }
       );
     }
@@ -65,15 +78,14 @@ export async function POST(request: NextRequest) {
 
     if (
       !reference ||
-      reference.length > 100 ||
-      !/^SF-[a-f0-9]+$/i.test(reference)
+      !/^SF-[a-f0-9]{24}$/i.test(reference)
     ) {
-      return NextResponse.json(
+      return jsonResponse(
         {
           success: false,
           message: "Invalid payment reference.",
         },
-        { status: 400 }
+        400
       );
     }
 
@@ -87,47 +99,18 @@ export async function POST(request: NextRequest) {
     });
 
     if (!order) {
-      return NextResponse.json(
+      return jsonResponse(
         {
           success: false,
           message: "Order not found.",
         },
-        { status: 404 }
+        404
       );
     }
 
+    // Return a receipt only for an order already confirmed as paid.
     if (order.paymentStatus === "paid") {
-      if (order.inventoryReviewRequired) {
-        return NextResponse.json({
-          success: true,
-          paid: true,
-          message:
-            "Payment confirmed. Your order is being reviewed for stock availability.",
-        });
-      }
-
-      if (!order.inventoryDeducted) {
-        console.error(
-          "Paid order has inconsistent inventory status:",
-          order._id
-        );
-
-        return NextResponse.json(
-          {
-            success: false,
-            paid: true,
-            message:
-              "Payment was received, but this order requires support review.",
-          },
-          { status: 409 }
-        );
-      }
-
-      return NextResponse.json({
-        success: true,
-        paid: true,
-        message: "Payment has already been confirmed.",
-      });
+      return respondWithConfirmedOrder(order);
     }
 
     if (
@@ -135,30 +118,34 @@ export async function POST(request: NextRequest) {
       order.orderStatus !== "pending" ||
       order.inventoryDeducted
     ) {
-      return NextResponse.json(
+      return jsonResponse(
         {
           success: false,
-          message: "This order cannot be verified in its current state.",
+          message:
+            "This order cannot be verified in its current state.",
         },
-        { status: 409 }
+        409
       );
     }
 
-    const transaction = await verifyPaystackPayment(reference);
+    // Independently verify the transaction with Paystack.
+    const transaction =
+      await verifyPaystackPayment(reference);
 
     if (transaction.reference !== order.paymentReference) {
-      return NextResponse.json(
+      return jsonResponse(
         {
           success: false,
           message: "Payment reference does not match.",
         },
-        { status: 400 }
+        400
       );
     }
 
     const expectedAmount = Math.round(order.total * 100);
 
     if (
+      !Number.isFinite(order.total) ||
       !Number.isSafeInteger(expectedAmount) ||
       expectedAmount <= 0 ||
       transaction.amount !== expectedAmount ||
@@ -169,18 +156,18 @@ export async function POST(request: NextRequest) {
         order._id
       );
 
-      return NextResponse.json(
+      return jsonResponse(
         {
           success: false,
           message:
             "Payment amount or currency does not match.",
         },
-        { status: 400 }
+        400
       );
     }
 
     if (transaction.status !== "success") {
-      return NextResponse.json({
+      return jsonResponse({
         success: false,
         paid: false,
         message: "Payment has not been confirmed yet.",
@@ -191,12 +178,12 @@ export async function POST(request: NextRequest) {
       transaction.paid_at &&
       Number.isNaN(Date.parse(transaction.paid_at))
     ) {
-      return NextResponse.json(
+      return jsonResponse(
         {
           success: false,
           message: "Invalid payment confirmation date.",
         },
-        { status: 400 }
+        400
       );
     }
 
@@ -205,8 +192,6 @@ export async function POST(request: NextRequest) {
       : new Date();
 
     const session = await mongoose.startSession();
-
-    let inventoryReviewRequired = false;
 
     try {
       await session.withTransaction(async () => {
@@ -222,10 +207,9 @@ export async function POST(request: NextRequest) {
           );
         }
 
+        // The webhook or another verification request may have
+        // confirmed payment while this request was running.
         if (currentOrder.paymentStatus === "paid") {
-          inventoryReviewRequired =
-            currentOrder.inventoryReviewRequired;
-
           return;
         }
 
@@ -241,9 +225,8 @@ export async function POST(request: NextRequest) {
 
         let stockAvailable = true;
 
-        // Attempt all stock deductions within the transaction.
-        // If any item is unavailable, the transaction is aborted
-        // so partial deductions cannot remain.
+        // Deduct every item within the same transaction.
+        // If any item fails, all stock deductions are rolled back.
         for (const item of currentOrder.items) {
           const result = await Product.updateOne(
             {
@@ -265,24 +248,25 @@ export async function POST(request: NextRequest) {
           }
         }
 
-        if (stockAvailable) {
-          currentOrder.paymentStatus = "paid";
-          currentOrder.inventoryDeducted = true;
-          currentOrder.inventoryReviewRequired = false;
-          currentOrder.paidAt = paidAt;
-
-          await currentOrder.save({ session });
-        } else {
-          // Abort stock changes first; then record the confirmed
-          // payment and review flag in a separate database update.
+        if (!stockAvailable) {
           throw new Error("INVENTORY_REVIEW_REQUIRED");
         }
+
+        currentOrder.paymentStatus = "paid";
+        currentOrder.inventoryDeducted = true;
+        currentOrder.inventoryReviewRequired = false;
+        currentOrder.paidAt = paidAt;
+
+        await currentOrder.save({ session });
       });
     } catch (error) {
       if (
         error instanceof Error &&
         error.message === "INVENTORY_REVIEW_REQUIRED"
       ) {
+        // The transaction has aborted, so no partial stock
+        // deduction remains. Record the confirmed payment and
+        // flag the order for administrator review.
         const updatedOrder = await Order.findOneAndUpdate(
           {
             _id: order._id,
@@ -300,16 +284,28 @@ export async function POST(request: NextRequest) {
               paidAt,
             },
           },
-          { new: true, runValidators: true }
+          {
+            new: true,
+            runValidators: true,
+          }
         );
 
         if (!updatedOrder) {
-          throw new OrderStateError(
-            "Unable to record payment for inventory review."
-          );
-        }
+          // The webhook may have won the race and already
+          // recorded the payment. Do not report a false failure.
+          const latestOrder = await Order.findOne({
+            _id: order._id,
+            userId: user.id,
+            paymentReference: reference,
+            paymentStatus: "paid",
+          });
 
-        inventoryReviewRequired = true;
+          if (!latestOrder) {
+            throw new OrderStateError(
+              "Unable to record payment for inventory review."
+            );
+          }
+        }
       } else {
         throw error;
       }
@@ -317,20 +313,21 @@ export async function POST(request: NextRequest) {
       await session.endSession();
     }
 
-    if (inventoryReviewRequired) {
-      return NextResponse.json({
-        success: true,
-        paid: true,
-        message:
-          "Payment confirmed. Your order is being reviewed for stock availability.",
-      });
+    // Always read the final saved state before issuing a receipt.
+    const confirmedOrder = await Order.findOne({
+      _id: order._id,
+      userId: user.id,
+      paymentReference: reference,
+      paymentStatus: "paid",
+    });
+
+    if (!confirmedOrder) {
+      throw new OrderStateError(
+        "Confirmed order could not be retrieved."
+      );
     }
 
-    return NextResponse.json({
-      success: true,
-      paid: true,
-      message: "Payment confirmed successfully.",
-    });
+    return respondWithConfirmedOrder(confirmedOrder);
   } catch (error) {
     if (error instanceof OrderStateError) {
       console.error(
@@ -338,27 +335,127 @@ export async function POST(request: NextRequest) {
         error.message
       );
 
-      return NextResponse.json(
+      return jsonResponse(
         {
           success: false,
           message:
             "This order requires further review. Please contact support.",
         },
-        { status: 409 }
+        409
       );
     }
 
     console.error(
       "Payment verification error:",
-      error instanceof Error ? error.message : "Unknown error"
+      error instanceof Error
+        ? error.message
+        : "Unknown error"
     );
 
-    return NextResponse.json(
+    return jsonResponse(
       {
         success: false,
         message: "Unable to verify payment right now.",
       },
-      { status: 500 }
+      500
     );
   }
+}
+
+function respondWithConfirmedOrder(
+  order: NonNullable<Awaited<ReturnType<typeof Order.findOne>>>
+) {
+  if (order.paymentStatus !== "paid") {
+    return jsonResponse(
+      {
+        success: false,
+        message: "Payment has not been confirmed.",
+      },
+      409
+    );
+  }
+
+  if (
+    order.inventoryReviewRequired &&
+    order.inventoryDeducted
+  ) {
+    console.error(
+      "Paid order has inconsistent inventory flags:",
+      order._id
+    );
+
+    return jsonResponse(
+      {
+        success: false,
+        paid: true,
+        message:
+          "Payment was received, but this order requires support review.",
+      },
+      409
+    );
+  }
+
+  if (
+    !order.inventoryReviewRequired &&
+    !order.inventoryDeducted
+  ) {
+    console.error(
+      "Paid order has no confirmed inventory deduction:",
+      order._id
+    );
+
+    return jsonResponse(
+      {
+        success: false,
+        paid: true,
+        message:
+          "Payment was received, but this order requires support review.",
+      },
+      409
+    );
+  }
+
+  const inventoryReviewRequired =
+    order.inventoryReviewRequired;
+
+  return jsonResponse({
+    success: true,
+    paid: true,
+    message: inventoryReviewRequired
+      ? "Payment confirmed. Your order is being reviewed for stock availability."
+      : "Payment confirmed successfully.",
+    receipt: buildOrderReceipt(order),
+  });
+}
+
+// Build the customer-facing receipt using saved database data.
+// Never expose customerEmail or unnecessary private fields.
+function buildOrderReceipt(
+  order: NonNullable<Awaited<ReturnType<typeof Order.findOne>>>
+) {
+  return {
+    reference: order.paymentReference,
+    paymentStatus: order.paymentStatus,
+    orderStatus: order.orderStatus,
+    customerName: order.customerName,
+    customerPhone: order.customerPhone,
+    deliveryAddress: order.deliveryAddress,
+    deliveryRegion: order.deliveryRegion,
+    deliveryDistrict: order.deliveryDistrict || "",
+    items: order.items.map((item) => ({
+      productId: item.productId,
+      name: item.name,
+      unitPrice: item.unitPrice,
+      quantity: item.quantity,
+      subtotal: item.subtotal,
+    })),
+    itemsTotal: order.itemsTotal,
+    deliveryFee: order.deliveryFee,
+    total: order.total,
+    currency: order.currency,
+    paidAt: order.paidAt?.toISOString() || null,
+    createdAt: order.createdAt.toISOString(),
+    inventoryReviewRequired:
+      order.inventoryReviewRequired,
+  };
 }

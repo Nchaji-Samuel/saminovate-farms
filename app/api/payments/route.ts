@@ -19,6 +19,9 @@ import { Order } from "@/lib/models/Order";
 
 import { initializePaystackPayment } from "@/lib/paystack";
 
+const MAX_REQUEST_SIZE = 32 * 1024;
+const PRODUCTION_HOSTNAME = "saminovate-farms.netlify.app";
+
 type CartItemInput = {
   id: number;
   qty: number;
@@ -32,22 +35,168 @@ type OrderItemInput = {
   subtotal: number;
 };
 
+function jsonResponse(
+  data: Record<string, unknown>,
+  status = 200
+) {
+  return NextResponse.json(data, {
+    status,
+    headers: {
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
+async function readRequestBody(
+  request: NextRequest
+): Promise<unknown | null> {
+  const contentLength = request.headers.get("content-length");
+
+  if (contentLength !== null) {
+    if (!/^\d+$/.test(contentLength)) {
+      return null;
+    }
+
+    const size = Number(contentLength);
+
+    if (
+      !Number.isSafeInteger(size) ||
+      size > MAX_REQUEST_SIZE
+    ) {
+      return null;
+    }
+  }
+
+  if (!request.body) {
+    return null;
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalSize = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+
+      if (done) break;
+
+      totalSize += value.byteLength;
+
+      if (totalSize > MAX_REQUEST_SIZE) {
+        await reader.cancel();
+        return null;
+      }
+
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const body = new Uint8Array(totalSize);
+  let offset = 0;
+
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  try {
+    return JSON.parse(
+      new TextDecoder("utf-8", { fatal: true }).decode(body)
+    );
+  } catch {
+    return null;
+  }
+}
+
+function toPesewas(
+  value: unknown,
+  allowZero = false
+): number | null {
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value < 0 ||
+    (!allowZero && value === 0)
+  ) {
+    return null;
+  }
+
+  const amount = Math.round(value * 100);
+
+  if (
+    !Number.isSafeInteger(amount) ||
+    (!allowZero && amount <= 0) ||
+    Math.abs(value * 100 - amount) > 0.000001
+  ) {
+    return null;
+  }
+
+  return amount;
+}
+
+function getApplicationUrl(): string | null {
+  const configuredUrl = process.env.APP_URL;
+
+  if (!configuredUrl) return null;
+
+  try {
+    const url = new URL(configuredUrl);
+
+    const isProduction = process.env.NODE_ENV === "production";
+
+    if (
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash ||
+      !["http:", "https:"].includes(url.protocol) ||
+      (isProduction && url.protocol !== "https:") ||
+      (url.pathname !== "/" && url.pathname !== "")
+    ) {
+      return null;
+    }
+
+    // Restrict production payment callbacks to the official domain.
+    if (
+      isProduction &&
+      url.hostname !== PRODUCTION_HOSTNAME
+    ) {
+      return null;
+    }
+
+    if (
+      !isProduction &&
+      url.protocol === "http:" &&
+      !["localhost", "127.0.0.1"].includes(url.hostname)
+    ) {
+      return null;
+    }
+
+    return url.origin;
+  } catch {
+    return null;
+  }
+}
+
 // CREATE ORDER AND INITIALIZE PAYSTACK PAYMENT
 export async function POST(request: NextRequest) {
   try {
     if (!isSameOrigin(request)) {
-      return NextResponse.json(
+      return jsonResponse(
         { error: "Request blocked." },
-        { status: 403 }
+        403
       );
     }
 
     const user = await getCurrentUser();
 
     if (!user) {
-      return NextResponse.json(
+      return jsonResponse(
         { error: "Please log in before placing an order." },
-        { status: 401 }
+        401
       );
     }
 
@@ -60,86 +209,79 @@ export async function POST(request: NextRequest) {
     if (!limit.ok) {
       return NextResponse.json(
         {
-          error:
-            "Too many payment attempts. Please try again later.",
+          error: "Too many payment attempts. Please try again later.",
         },
         {
           status: 429,
           headers: {
             "Retry-After": String(limit.retryAfter),
+            "Cache-Control": "no-store",
           },
         }
       );
     }
 
-    if (!user.email) {
-      return NextResponse.json(
+    if (
+      typeof user.email !== "string" ||
+      !user.email.trim()
+    ) {
+      return jsonResponse(
         { error: "Your account must have an email address." },
-        { status: 400 }
+        400
       );
     }
 
-    const appUrl = process.env.APP_URL?.replace(/\/+$/, "");
+    const email = user.email.trim();
+
+    const appUrl = getApplicationUrl();
 
     if (!appUrl) {
-      console.error("APP_URL is not configured.");
+      console.error("APP_URL is missing or invalid.");
 
-      return NextResponse.json(
+      return jsonResponse(
         { error: "Payment service is not configured." },
-        { status: 500 }
+        500
       );
     }
 
-    let payload: {
-      items?: unknown;
-      region?: unknown;
-      district?: unknown;
-      phone?: unknown;
-      address?: unknown;
-    };
+    const payload = await readRequestBody(request);
 
-    try {
-      const parsed: unknown = await request.json();
-
-      if (
-        !parsed ||
-        typeof parsed !== "object" ||
-        Array.isArray(parsed)
-      ) {
-        return NextResponse.json(
-          { error: "Invalid request body." },
-          { status: 400 }
-        );
-      }
-
-      payload = parsed as typeof payload;
-    } catch {
-      return NextResponse.json(
-        { error: "Invalid request body." },
-        { status: 400 }
+    if (
+      !payload ||
+      typeof payload !== "object" ||
+      Array.isArray(payload)
+    ) {
+      return jsonResponse(
+        { error: "Invalid or oversized request body." },
+        400
       );
     }
 
-    const { items, region, district, phone, address } = payload;
+    const body = payload as Record<string, unknown>;
+
+    const {
+      items,
+      region,
+      district,
+      phone,
+      address,
+    } = body;
 
     if (
       !Array.isArray(items) ||
       items.length === 0 ||
       items.length > 50
     ) {
-      return NextResponse.json(
-        {
-          error:
-            "Your cart is empty or contains too many items.",
-        },
-        { status: 400 }
+      return jsonResponse(
+        { error: "Your cart is empty or contains too many items." },
+        400
       );
     }
 
     if (typeof region !== "string") {
-      return NextResponse.json(
+      return jsonResponse(
         { error: "Please select a delivery region." },
-        { status: 400 }
+        400
       );
     }
 
@@ -148,55 +290,56 @@ export async function POST(request: NextRequest) {
     );
 
     if (!selectedRegion) {
-      return NextResponse.json(
+      return jsonResponse(
         { error: "Invalid delivery region." },
-        { status: 400 }
+        400
       );
     }
 
-    // Validate the selected district against the server's
-    // Ghana district list, not just the customer's browser.
     if (
       typeof district !== "string" ||
       !district.trim()
     ) {
-      return NextResponse.json(
+      return jsonResponse(
         { error: "Please select a delivery district." },
-        { status: 400 }
+        400
       );
     }
 
     const selectedDistrict = district.trim();
+
     const validDistricts = getDistrictsForRegion(
       selectedRegion.name
     );
 
     if (!validDistricts.includes(selectedDistrict)) {
-      return NextResponse.json(
+      return jsonResponse(
         { error: "Invalid delivery district for the selected region." },
-        { status: 400 }
+        400
       );
     }
 
     if (
       typeof phone !== "string" ||
       phone.trim().length < 7 ||
-      phone.trim().length > 20
+      phone.trim().length > 20 ||
+      /[\u0000-\u001f\u007f]/.test(phone)
     ) {
-      return NextResponse.json(
+      return jsonResponse(
         { error: "Please provide a valid phone number." },
-        { status: 400 }
+        400
       );
     }
 
     if (
       typeof address !== "string" ||
       address.trim().length < 5 ||
-      address.trim().length > 300
+      address.trim().length > 300 ||
+      /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(address)
     ) {
-      return NextResponse.json(
+      return jsonResponse(
         { error: "Please provide a valid delivery address." },
-        { status: 400 }
+        400
       );
     }
 
@@ -207,16 +350,16 @@ export async function POST(request: NextRequest) {
       if (
         !item ||
         typeof item !== "object" ||
-        !("id" in item) ||
-        !("qty" in item)
+        Array.isArray(item)
       ) {
-        return NextResponse.json(
+        return jsonResponse(
           { error: "Invalid cart item." },
-          { status: 400 }
+          400
         );
       }
 
       const cartItem = item as Record<string, unknown>;
+
       const id = cartItem.id;
       const qty = cartItem.qty;
 
@@ -229,19 +372,16 @@ export async function POST(request: NextRequest) {
         qty < 1 ||
         qty > 10
       ) {
-        return NextResponse.json(
+        return jsonResponse(
           { error: "Invalid product quantity." },
-          { status: 400 }
+          400
         );
       }
 
       if (seenIds.has(id)) {
-        return NextResponse.json(
-          {
-            error:
-              "Duplicate products are not allowed in the cart.",
-          },
-          { status: 400 }
+        return jsonResponse(
+          { error: "Duplicate products are not allowed in the cart." },
+          400
         );
       }
 
@@ -249,7 +389,6 @@ export async function POST(request: NextRequest) {
       cartItems.push({ id, qty });
     }
 
-    // Connect to MongoDB and retrieve trusted product records.
     await connectDB();
 
     const productIds = cartItems.map((item) => item.id);
@@ -269,22 +408,31 @@ export async function POST(request: NextRequest) {
 
     const orderItems: OrderItemInput[] = [];
 
+    let itemsTotalPesewas = 0;
+
     for (const cartItem of cartItems) {
       const product = productsById.get(cartItem.id);
 
       if (!product) {
-        return NextResponse.json(
+        return jsonResponse(
           {
             error:
               "One of the products is unavailable or no longer active.",
           },
-          { status: 400 }
+          400
         );
       }
 
-      // Check region coverage.
-      // Missing or empty deliveryRegions means nationwide
-      // availability for legacy products.
+      if (
+        typeof product.name !== "string" ||
+        !product.name.trim()
+      ) {
+        return jsonResponse(
+          { error: "A product has invalid information." },
+          400
+        );
+      }
+
       const allowedRegions = product.deliveryRegions;
 
       if (
@@ -292,19 +440,16 @@ export async function POST(request: NextRequest) {
         allowedRegions.length > 0 &&
         !(allowedRegions as string[]).includes(selectedRegion.name)
       ) {
-        return NextResponse.json(
+        return jsonResponse(
           {
             error: `${product.name} cannot currently be delivered to ${selectedRegion.name}. Please remove this product or select another delivery region.`,
             productId: product.id,
             unavailableRegion: selectedRegion.name,
           },
-          { status: 400 }
+          400
         );
       }
 
-      // Check district coverage.
-      // Missing or empty deliveryDistricts means the product
-      // can be delivered anywhere within its allowed region(s).
       const districtCoverage = product.deliveryDistricts;
 
       if (
@@ -320,91 +465,127 @@ export async function POST(request: NextRequest) {
           !Array.isArray(regionCoverage.districts) ||
           !regionCoverage.districts.includes(selectedDistrict)
         ) {
-          return NextResponse.json(
+          return jsonResponse(
             {
               error: `${product.name} cannot currently be delivered to ${selectedDistrict}, ${selectedRegion.name}. Please remove this product or select another delivery location.`,
               productId: product.id,
               unavailableRegion: selectedRegion.name,
               unavailableDistrict: selectedDistrict,
             },
-            { status: 400 }
+            400
           );
         }
       }
 
-      if (
-        !Number.isFinite(product.price) ||
-        product.price <= 0
-      ) {
+      const unitPricePesewas = toPesewas(product.price);
+
+      if (unitPricePesewas === null) {
         console.error(
           `Invalid price for product ID ${product.id}.`
         );
 
-        return NextResponse.json(
+        return jsonResponse(
           { error: "A product has an invalid price." },
-          { status: 400 }
+          400
         );
       }
 
-      const availableStock = Math.max(
-        0,
-        Math.floor(product.stock ?? 0)
-      );
+      const availableStock =
+        typeof product.stock === "number" &&
+        Number.isFinite(product.stock)
+          ? Math.max(0, Math.floor(product.stock))
+          : 0;
 
       if (availableStock < cartItem.qty) {
-        return NextResponse.json(
+        return jsonResponse(
           {
             error: `Only ${availableStock} unit(s) of ${product.name} are available.`,
           },
-          { status: 400 }
+          400
         );
       }
 
-      // The database price is authoritative.
-      // oldPrice is only a display/reference price.
-      const unitPrice = product.price;
-      const subtotal = Number(
-        (unitPrice * cartItem.qty).toFixed(2)
-      );
+      const subtotalPesewas =
+        unitPricePesewas * cartItem.qty;
+
+      if (!Number.isSafeInteger(subtotalPesewas)) {
+        return jsonResponse(
+          { error: "Invalid product subtotal." },
+          400
+        );
+      }
+
+      itemsTotalPesewas += subtotalPesewas;
+
+      if (!Number.isSafeInteger(itemsTotalPesewas)) {
+        return jsonResponse(
+          { error: "Order total is too large." },
+          400
+        );
+      }
 
       orderItems.push({
         productId: product.id,
-        name: product.name,
-        unitPrice,
+        name: product.name.trim(),
+        unitPrice: unitPricePesewas / 100,
         quantity: cartItem.qty,
-        subtotal,
+        subtotal: subtotalPesewas / 100,
       });
     }
 
-    const itemsTotal = Number(
-      orderItems
-        .reduce((sum, item) => sum + item.subtotal, 0)
-        .toFixed(2)
+    const freeDeliveryThreshold = toPesewas(
+      FREE_DELIVERY_MIN,
+      true
     );
 
-    const deliveryFee =
-      itemsTotal >= FREE_DELIVERY_MIN
-        ? 0
-        : selectedRegion.fee;
-
-    const total = Number(
-      (itemsTotal + deliveryFee).toFixed(2)
+    const regionalDeliveryFee = toPesewas(
+      selectedRegion.fee,
+      true
     );
 
-    if (!Number.isFinite(total) || total <= 0) {
-      return NextResponse.json(
-        { error: "Invalid order total." },
-        { status: 400 }
+    if (
+      freeDeliveryThreshold === null ||
+      regionalDeliveryFee === null
+    ) {
+      console.error("Invalid delivery pricing configuration.");
+
+      return jsonResponse(
+        { error: "Delivery pricing is not configured correctly." },
+        500
       );
     }
+
+    const deliveryFeePesewas =
+      itemsTotalPesewas >= freeDeliveryThreshold
+        ? 0
+        : regionalDeliveryFee;
+
+    const totalPesewas =
+      itemsTotalPesewas + deliveryFeePesewas;
+
+    if (
+      !Number.isSafeInteger(totalPesewas) ||
+      totalPesewas <= 0
+    ) {
+      return jsonResponse(
+        { error: "Invalid order total." },
+        400
+      );
+    }
+
+    const itemsTotal = itemsTotalPesewas / 100;
+    const deliveryFee = deliveryFeePesewas / 100;
+    const total = totalPesewas / 100;
 
     const reference = `SF-${randomBytes(12).toString("hex")}`;
 
     // Save the order before initializing payment.
+    // Do not delete it if the payment request times out:
+    // the outcome may be uncertain and needs reconciliation.
     const order = await Order.create({
       userId: user.id,
       customerName: user.name?.trim() || "Customer",
-      customerEmail: user.email,
+      customerEmail: email,
       customerPhone: phone.trim(),
       deliveryAddress: address.trim(),
       deliveryRegion: selectedRegion.name,
@@ -422,46 +603,42 @@ export async function POST(request: NextRequest) {
       orderStatus: "pending",
     });
 
-    // Paystack expects the amount in pesewas.
-    // Use the server-calculated order total.
     const payment = await initializePaystackPayment({
-      email: user.email,
-      amount: Math.round(total * 100),
+      email,
+      amount: totalPesewas,
       reference,
       callbackUrl: `${appUrl}/checkout/verify`,
     });
 
     if (payment.reference !== reference) {
-      console.error("Paystack returned a mismatched reference.");
+      console.error(
+        "Paystack returned a mismatched payment reference."
+      );
 
-      return NextResponse.json(
-        {
-          error:
-            "Unable to confirm payment initialization.",
-        },
-        { status: 502 }
+      return jsonResponse(
+        { error: "Unable to confirm payment initialization." },
+        502
       );
     }
 
     order.authorizationUrl = payment.authorization_url;
     await order.save();
 
-    return NextResponse.json({
+    return jsonResponse({
       authorizationUrl: payment.authorization_url,
       reference,
     });
   } catch (error) {
     console.error(
       "Order creation or payment initialization failed:",
-      error instanceof Error ? error.message : "Unknown error"
+      error instanceof Error
+        ? error.message
+        : "Unknown error"
     );
 
-    return NextResponse.json(
-      {
-        error:
-          "Unable to start payment. Please try again.",
-      },
-      { status: 500 }
+    return jsonResponse(
+      { error: "Unable to start payment. Please try again." },
+      500
     );
   }
 }

@@ -49,6 +49,11 @@ const homepageSettingsSchema = new Schema(
       type: [homepageImageSchema],
       default: [],
     },
+
+    categoryImages: {
+      type: [homepageImageSchema],
+      default: [],
+    },
   },
   {
     timestamps: true,

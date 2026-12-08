@@ -1,4 +1,3 @@
-
 "use client";
 
 import SafeImage from "./SafeImage";
@@ -16,6 +15,7 @@ import {
 const REGION_NAMES = REGIONS.map((region) => region.name);
 
 type ProductImage = {
+  _id: string;
   url: string;
   alt?: string;
   publicId?: string;
@@ -37,6 +37,9 @@ type Product = {
   oldPrice?: number;
   stock: number;
   status: "active" | "inactive" | "archived";
+  featured?: boolean;
+  trending?: boolean;
+  topSelling?: boolean;
   images?: ProductImage[];
   deliveryRegions?: string[];
   deliveryDistricts?: DeliveryDistrict[];
@@ -59,22 +62,18 @@ type ProductForm = {
   status: "active" | "inactive" | "archived";
   deliveryRegions: string[];
   deliveryDistricts: Record<string, string[]>;
+  featured: boolean;
+  trending: boolean;
+  topSelling: boolean;
 };
 
-const categories = [
-  { slug: "phones-tablets", name: "Phones & Tablets" },
-  { slug: "appliances", name: "Appliances" },
-  { slug: "health-beauty", name: "Health & Beauty" },
-  { slug: "tvs-audio", name: "TVs & Audio" },
-  { slug: "computing", name: "Computing" },
-  { slug: "electronics", name: "Electronics" },
-  { slug: "farm-groceries", name: "Farm & Groceries" },
-  { slug: "home-office", name: "Home & Office" },
-  { slug: "fashion", name: "Fashion" },
-  { slug: "kids-babies", name: "Kids & Babies" },
-  { slug: "sports-fitness", name: "Sports & Fitness" },
-  { slug: "auto-mobiles", name: "Auto & Mobiles" },
-];
+type AdminCategory = {
+  _id: string;
+  name: string;
+  slug: string;
+  type: "product" | "service";
+  isActive: boolean;
+};
 
 function createDefaultDeliveryDistricts(
   regions: string[]
@@ -112,13 +111,16 @@ function convertDeliveryDistricts(
 const emptyForm: ProductForm = {
   name: "",
   description: "",
-  category: "electronics",
+  category: "",
   price: "",
   oldPrice: "",
   stock: "",
   status: "active",
   deliveryRegions: [...REGION_NAMES],
   deliveryDistricts: createDefaultDeliveryDistricts(REGION_NAMES),
+  featured: false,
+  trending: false,
+  topSelling: false,
 };
 
 const MAX_FILE_SIZE = 5 * 1024 * 1024;
@@ -156,6 +158,8 @@ function LocalImagePreview({ file }: { file: File }) {
 
 export default function AdminProducts() {
   const [products, setProducts] = useState<Product[]>([]);
+  const [categories, setCategories] = useState<AdminCategory[]>([]);
+  const [categoryError, setCategoryError] = useState("");
   const [pagination, setPagination] = useState<Pagination | null>(null);
 
   const [search, setSearch] = useState("");
@@ -177,10 +181,12 @@ export default function AdminProducts() {
   });
 
   const [saving, setSaving] = useState(false);
+  const [archivingId, setArchivingId] = useState<string | null>(null);
 
-  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [uploadingImages, setUploadingImages] = useState(false);
+  const [managingImageId, setManagingImageId] = useState<string | null>(null);
   const [uploadProgress, setUploadProgress] = useState("");
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
 
   const imageInputRef = useRef<HTMLInputElement>(null);
 
@@ -242,6 +248,48 @@ export default function AdminProducts() {
     };
   }, [loadProducts]);
 
+  useEffect(() => {
+    const controller = new AbortController();
+
+    async function loadCategories() {
+      try {
+        const response = await fetch("/api/admin/categories", {
+          credentials: "same-origin",
+          cache: "no-store",
+          signal: controller.signal,
+        });
+
+        const data = await response.json();
+
+        if (
+          !response.ok ||
+          !data.success ||
+          !Array.isArray(data.categories)
+        ) {
+          throw new Error(
+            data.message || "Unable to load product categories."
+          );
+        }
+
+        setCategories(
+          data.categories.filter(
+            (category: AdminCategory) => category.type === "product"
+          )
+        );
+        setCategoryError("");
+      } catch (err) {
+        if (err instanceof Error && err.name !== "AbortError") {
+          setCategoryError(err.message);
+        }
+      }
+    }
+
+    void loadCategories();
+
+    return () => {
+      controller.abort();
+    };
+  }, []);
   function handleSearch(value: string) {
     setSearch(value);
     setPage(1);
@@ -260,6 +308,7 @@ export default function AdminProducts() {
 
     setForm({
       ...emptyForm,
+      category: categories.find((category) => category.isActive)?.slug ?? "",
       deliveryRegions: [...REGION_NAMES],
       deliveryDistricts: createDefaultDeliveryDistricts(REGION_NAMES),
     });
@@ -303,6 +352,9 @@ export default function AdminProducts() {
         selectedRegions,
         product.deliveryDistricts
       ),
+      featured: product.featured ?? false,
+      trending: product.trending ?? false,
+      topSelling: product.topSelling ?? false,
     });
 
     setSelectedFiles([]);
@@ -467,6 +519,59 @@ export default function AdminProducts() {
     }
   }
 
+  async function manageProductImage(
+    imageId: string,
+    action: "left" | "right" | "remove"
+  ) {
+    if (!editingProduct || managingImageId !== null) {
+      return;
+    }
+
+    if (
+      action === "remove" &&
+      !window.confirm(
+        "Remove this image from the product? The stored image file will be preserved."
+      )
+    ) {
+      return;
+    }
+
+    setManagingImageId(imageId);
+    setError("");
+    setMessage("");
+
+    try {
+      const response = await fetch("/api/admin/products/images/manage", {
+        method: action === "remove" ? "DELETE" : "PATCH",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          productId: editingProduct,
+          imageId,
+          ...(action === "remove" ? {} : { action }),
+        }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok || !data.success) {
+        throw new Error(data.message || "Image management failed.");
+      }
+
+      await loadProducts();
+      setMessage(data.message || "Product images updated successfully.");
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Unable to update this product image."
+      );
+    } finally {
+      setManagingImageId(null);
+    }
+  }
   async function saveProduct(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
 
@@ -581,6 +686,9 @@ export default function AdminProducts() {
                   status: form.status,
                   deliveryRegions: form.deliveryRegions,
                   deliveryDistricts,
+                  featured: form.featured,
+                  trending: form.trending,
+                  topSelling: form.topSelling,
                 }
               : {
                   productId,
@@ -593,6 +701,9 @@ export default function AdminProducts() {
                   status: form.status,
                   deliveryRegions: form.deliveryRegions,
                   deliveryDistricts,
+                  featured: form.featured,
+                  trending: form.trending,
+                  topSelling: form.topSelling,
                 }
           ),
         }
@@ -641,6 +752,58 @@ export default function AdminProducts() {
       );
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function archiveProduct(product: Product) {
+    const confirmed = window.confirm(
+      `Archive "${product.name}"? This removes it from the storefront and search immediately. You can restore it later by editing the product and changing its status back to Active.`
+    );
+
+    if (!confirmed) {
+      return;
+    }
+
+    setArchivingId(product._id);
+    setError("");
+    setMessage("");
+
+    try {
+      const response = await fetch("/api/admin/products/update", {
+        method: "PATCH",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          productId: product._id,
+          status: "archived",
+        }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok || !data.success) {
+        throw new Error(data.message || "Unable to archive product.");
+      }
+
+      setMessage(
+        `"${product.name}" was archived and removed from the storefront.`
+      );
+
+      if (editingProduct === product._id) {
+        cancelEditing();
+      }
+
+      await loadProducts();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Something went wrong while archiving the product."
+      );
+    } finally {
+      setArchivingId(null);
     }
   }
 
@@ -719,7 +882,7 @@ export default function AdminProducts() {
         <select
           value={status}
           onChange={(event) => handleStatus(event.target.value)}
-          className="rounded-lg border border-gray-300 px-4 py-3 text-sm outline-none focus:border-blue-500"
+          className="w-full rounded-lg border border-gray-300 px-4 py-3 text-sm outline-none focus:border-blue-500 sm:w-auto"
         >
           <option value="all">All products</option>
           <option value="active">Active</option>
@@ -817,12 +980,25 @@ export default function AdminProducts() {
                 }
                 className="w-full rounded-lg border px-3 py-2.5 text-sm outline-none focus:border-blue-500"
               >
-                {categories.map((category) => (
-                  <option key={category.slug} value={category.slug}>
-                    {category.name}
-                  </option>
-                ))}
+                {categories
+                  .filter(
+                    (category) =>
+                      category.isActive || category.slug === form.category
+                  )
+                  .map((category) => (
+                    <option key={category.slug} value={category.slug}>
+                      {category.name}
+                      {!category.isActive
+                        ? " (Inactive — existing product)"
+                        : ""}
+                    </option>
+                  ))}
               </select>
+              {categoryError && (
+                <p className="mt-1 text-sm text-red-600">
+                  {categoryError}
+                </p>
+              )}
             </div>
 
             <div>
@@ -844,6 +1020,44 @@ export default function AdminProducts() {
                 <option value="inactive">Inactive</option>
                 <option value="archived">Archived</option>
               </select>
+            </div>
+
+            <div className="md:col-span-2 flex flex-wrap gap-5 rounded-lg border bg-gray-50 p-3">
+              <label className="flex items-center gap-2 text-sm font-medium text-gray-700">
+                <input
+                  type="checkbox"
+                  checked={form.featured}
+                  onChange={(event) =>
+                    updateField("featured", event.target.checked)
+                  }
+                  className="h-4 w-4 accent-blue-600"
+                />
+                Show in Featured Picks
+              </label>
+
+              <label className="flex items-center gap-2 text-sm font-medium text-gray-700">
+                <input
+                  type="checkbox"
+                  checked={form.trending}
+                  onChange={(event) =>
+                    updateField("trending", event.target.checked)
+                  }
+                  className="h-4 w-4 accent-blue-600"
+                />
+                Show in Trending Fashion
+              </label>
+
+              <label className="flex items-center gap-2 text-sm font-medium text-gray-700">
+                <input
+                  type="checkbox"
+                  checked={form.topSelling}
+                  onChange={(event) =>
+                    updateField("topSelling", event.target.checked)
+                  }
+                  className="h-4 w-4 accent-blue-600"
+                />
+                Show in Top Selling Items
+              </label>
             </div>
 
             <div className="md:col-span-2 rounded-xl border border-blue-200 bg-blue-50/40 p-4">
@@ -1180,7 +1394,7 @@ export default function AdminProducts() {
                   type="button"
                   onClick={uploadImages}
                   disabled={uploadingImages || saving}
-                  className="rounded-lg bg-green-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-green-700 disabled:cursor-not-allowed disabled:opacity-60"
+                  className="w-full rounded-lg bg-green-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-green-700 disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto"
                 >
                   {uploadingImages
                     ? "Uploading..."
@@ -1204,7 +1418,7 @@ export default function AdminProducts() {
                   <div className="flex flex-wrap gap-3">
                     {currentEditingProduct?.images?.map((image, index) => (
                       <div
-                        key={`${image.url}-${index}`}
+                        key={image._id}
                         className="w-28 rounded-lg border bg-white p-2"
                       >
                         <div className="relative h-20 w-full overflow-hidden rounded">
@@ -1220,9 +1434,61 @@ export default function AdminProducts() {
                           />
                         </div>
 
-                        <p className="mt-1 text-xs text-green-700">
-                          Uploaded
-                        </p>
+                        <div className="mt-2 flex items-center justify-between gap-1">
+                          <p className="text-xs text-green-700">
+                            {index === 0 ? "Primary image" : "Uploaded"}
+                          </p>
+                          {managingImageId === image._id && (
+                            <span className="text-xs text-blue-600">Working...</span>
+                          )}
+                        </div>
+
+                        <div className="mt-2 flex flex-wrap gap-1">
+                          <button
+                            type="button"
+                            onClick={() => manageProductImage(image._id, "left")}
+                            disabled={
+                              index === 0 ||
+                              managingImageId !== null ||
+                              uploadingImages ||
+                              saving
+                            }
+                            aria-label="Move image left"
+                            title="Move image left"
+                            className="rounded border px-2 py-1 text-xs hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            {"←"}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => manageProductImage(image._id, "right")}
+                            disabled={
+                              index === (currentEditingProduct?.images?.length ?? 0) - 1 ||
+                              managingImageId !== null ||
+                              uploadingImages ||
+                              saving
+                            }
+                            aria-label="Move image right"
+                            title="Move image right"
+                            className="rounded border px-2 py-1 text-xs hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            {"→"}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => manageProductImage(image._id, "remove")}
+                            disabled={
+                              managingImageId !== null ||
+                              uploadingImages ||
+                              saving
+                            }
+                            className="rounded border border-red-200 px-2 py-1 text-xs text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            Remove
+                          </button>
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -1370,13 +1636,32 @@ export default function AdminProducts() {
                       </td>
 
                       <td className="px-4 py-4">
-                        <button
-                          type="button"
-                          onClick={() => startEditing(product)}
-                          className="rounded-lg border border-blue-200 px-3 py-1.5 text-sm font-medium text-blue-700 hover:bg-blue-50"
-                        >
-                          Edit
-                        </button>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={() => startEditing(product)}
+                            className="rounded-lg border border-blue-200 px-3 py-1.5 text-sm font-medium text-blue-700 hover:bg-blue-50"
+                          >
+                            Edit
+                          </button>
+
+                          {product.status === "archived" ? (
+                            <span className="inline-flex items-center rounded-lg border border-gray-200 px-3 py-1.5 text-sm font-medium text-gray-400">
+                              Archived
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => archiveProduct(product)}
+                              disabled={archivingId === product._id}
+                              className="rounded-lg border border-red-200 px-3 py-1.5 text-sm font-medium text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-60"
+                            >
+                              {archivingId === product._id
+                                ? "Archiving..."
+                                : "Archive"}
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );

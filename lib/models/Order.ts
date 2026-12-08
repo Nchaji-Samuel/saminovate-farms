@@ -1,4 +1,4 @@
-﻿
+
 import mongoose, {
   Schema,
   type InferSchemaType,
@@ -12,6 +12,41 @@ const orderItemSchema = new Schema(
     unitPrice: { type: Number, required: true, min: 0 },
     quantity: { type: Number, required: true, min: 1, max: 10 },
     subtotal: { type: Number, required: true, min: 0 },
+  },
+  { _id: false }
+);
+
+const trackingEventSchema = new Schema(
+  {
+    type: {
+      type: String,
+      enum: ["status", "location"],
+      required: true,
+    },
+    status: {
+      type: String,
+      enum: ["pending", "processing", "shipped", "delivered", "cancelled"],
+    },
+    location: {
+      type: String,
+      trim: true,
+      maxlength: 120,
+    },
+    note: {
+      type: String,
+      trim: true,
+      maxlength: 300,
+    },
+    updatedAt: {
+      type: Date,
+      required: true,
+      default: Date.now,
+    },
+    updatedBy: {
+      type: String,
+      trim: true,
+      maxlength: 100,
+    },
   },
   { _id: false }
 );
@@ -123,6 +158,21 @@ const orderSchema = new Schema(
       enum: ["pending", "processing", "shipped", "delivered", "cancelled"],
       default: "pending",
       required: true,
+    },
+
+    trackingLocation: {
+      type: String,
+      trim: true,
+      maxlength: 120,
+    },
+
+    estimatedDeliveryAt: {
+      type: Date,
+    },
+
+    trackingHistory: {
+      type: [trackingEventSchema],
+      default: [],
     },
 
     authorizationUrl: { type: String },

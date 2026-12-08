@@ -1,11 +1,10 @@
-
 "use client";
 
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import ProductGrid from "./ProductGrid";
-import { allProducts, categories } from "@/lib/products";
+import { categories } from "@/lib/products";
 import type { Product } from "@/lib/products";
 
 type Sort = "relevance" | "low" | "high";
@@ -21,87 +20,66 @@ export default function SearchResults() {
   const q = (params.get("q") ?? "").trim().slice(0, 100);
 
   const [sort, setSort] = useState<Sort>("relevance");
-  const [databaseProducts, setDatabaseProducts] = useState<Product[]>([]);
+  const [results, setResults] = useState<Product[]>([]);
   const [loading, setLoading] = useState(false);
-
-  const matches = useMemo(() => {
-    const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
-
-    if (terms.length === 0) {
-      return [];
-    }
-
-    return allProducts.filter((product) => {
-      const catName =
-        categories.find((category) => category.slug === product.category)
-          ?.name ?? "";
-
-      const haystack = `${product.name} ${catName}`.toLowerCase();
-
-      return terms.every((term) => haystack.includes(term));
-    });
-  }, [q]);
+  const [error, setError] = useState("");
 
   useEffect(() => {
     let cancelled = false;
 
-    async function loadDatabaseProducts() {
-      const ids = matches.map((product) => product.id);
+    if (!q) {
+      return;
+    }
 
-      if (ids.length === 0) {
-        setDatabaseProducts([]);
-        setLoading(false);
-        return;
-      }
-
+    // Small debounce so we don't query the database on every keystroke.
+    const timeout = setTimeout(async () => {
       setLoading(true);
+      setError("");
 
       try {
         const response = await fetch(
-          `/api/products?ids=${ids.join(",")}`,
+          `/api/products?search=${encodeURIComponent(q)}`,
           { cache: "no-store" }
         );
 
         const data: ProductsApiResponse = await response.json();
 
         if (!response.ok || !data.success) {
-          throw new Error(data.error || "Unable to load products.");
+          throw new Error(data.error || "Unable to load search results.");
         }
 
         if (!cancelled) {
-          setDatabaseProducts(data.products ?? []);
+          setResults(data.products ?? []);
         }
-      } catch (error) {
-        console.error("Search product loading error:", error);
+      } catch (err) {
+        console.error("Search error:", err);
 
         if (!cancelled) {
-          setDatabaseProducts([]);
+          setError(
+            err instanceof Error
+              ? err.message
+              : "Unable to load search results."
+          );
+          setResults([]);
         }
       } finally {
         if (!cancelled) {
           setLoading(false);
         }
       }
-    }
-
-    void loadDatabaseProducts();
+    }, 300);
 
     return () => {
       cancelled = true;
+      clearTimeout(timeout);
     };
-  }, [matches]);
+  }, [q]);
 
-  const databaseProductsById = new Map(
-    databaseProducts.map((product) => [product.id, product])
-  );
-
-  const results = matches
-    .map((product) => databaseProductsById.get(product.id) ?? product)
-    .sort((a, b) => {
-      if (sort === "low") return a.price - b.price;
-      if (sort === "high") return b.price - a.price;
-      return 0;
-    });
+  const sortedResults = [...results].sort((a, b) => {
+    if (sort === "low") return a.price - b.price;
+    if (sort === "high") return b.price - a.price;
+    return 0;
+  });
 
   if (!q) {
     return (
@@ -129,8 +107,8 @@ export default function SearchResults() {
     <div className="min-w-0 space-y-4">
       <div className="flex min-w-0 flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <p className="min-w-0 break-words text-sm text-gray-700 sm:text-base">
-          {matches.length}{" "}
-          {matches.length === 1 ? "result" : "results"} for{" "}
+          {sortedResults.length}{" "}
+          {sortedResults.length === 1 ? "result" : "results"} for{" "}
           <strong>&ldquo;{q}&rdquo;</strong>
         </p>
 
@@ -150,21 +128,24 @@ export default function SearchResults() {
       </div>
 
       {loading && (
-        <p
-          role="status"
-          className="text-sm text-gray-500"
-        >
-          Updating product information...
+        <p role="status" className="text-sm text-gray-500">
+          Searching...
         </p>
       )}
 
-      {matches.length === 0 ? (
+      {error && (
+        <p className="rounded-xl bg-red-50 p-4 text-sm text-red-700">
+          {error}
+        </p>
+      )}
+
+      {!loading && !error && sortedResults.length === 0 ? (
         <p className="rounded-xl bg-white p-6 text-center text-sm leading-relaxed text-gray-600 sm:p-8 sm:text-base">
           No products matched your search. Try a different word, or browse
           the categories above.
         </p>
       ) : (
-        <ProductGrid products={results} />
+        !error && <ProductGrid products={sortedResults} />
       )}
     </div>
   );

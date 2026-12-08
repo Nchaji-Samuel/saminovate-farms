@@ -1,17 +1,50 @@
 ﻿
 import mongoose from "mongoose";
-import { NextRequest, NextResponse } from "next/server";
+import {
+  connection,
+  NextRequest,
+  NextResponse,
+} from "next/server";
 
 import { connectDB } from "@/lib/db";
 import { getAdminUser } from "@/lib/admin";
 import { Product } from "@/lib/models/Product";
-import { isSameOrigin } from "@/lib/security";
+import { Category } from "@/lib/models/Category";
+import {
+  clientIp,
+  isSameOrigin,
+} from "@/lib/security";
 import { rateLimit } from "@/lib/rateLimit";
 import { REGIONS } from "@/lib/delivery";
 import { getDistrictsForRegion } from "@/lib/data/ghana-districts";
 
-const allowedStatuses = ["active", "inactive", "archived"] as const;
+const MAX_BODY_SIZE = 16 * 1024;
+const MAX_PRICE = 1_000_000_000;
+const MAX_STOCK = 1_000_000;
+
+const allowedStatuses = [
+  "active",
+  "inactive",
+  "archived",
+] as const;
+
 const allowedRegions = REGIONS.map((region) => region.name);
+
+const ALLOWED_FIELDS = new Set([
+  "productId",
+  "name",
+  "description",
+  "category",
+  "price",
+  "oldPrice",
+  "stock",
+  "status",
+  "featured",
+  "trending",
+  "topSelling",
+  "deliveryRegions",
+  "deliveryDistricts",
+]);
 
 type ProductStatus = (typeof allowedStatuses)[number];
 
@@ -19,6 +52,108 @@ type DeliveryDistrict = {
   region: string;
   districts: string[];
 };
+
+const CACHE_HEADERS = {
+  "Cache-Control": "no-store, no-cache, must-revalidate",
+  Pragma: "no-cache",
+  Expires: "0",
+};
+
+function jsonResponse(
+  body: Record<string, unknown>,
+  status = 200
+) {
+  return NextResponse.json(body, {
+    status,
+    headers: CACHE_HEADERS,
+  });
+}
+
+async function readRequestBody(
+  request: NextRequest
+): Promise<unknown> {
+  const contentLength = request.headers.get("content-length");
+
+  if (contentLength !== null) {
+    if (!/^\d+$/.test(contentLength)) {
+      throw new Error("INVALID_CONTENT_LENGTH");
+    }
+
+    const size = Number(contentLength);
+
+    if (
+      !Number.isSafeInteger(size) ||
+      size > MAX_BODY_SIZE
+    ) {
+      throw new Error("BODY_TOO_LARGE");
+    }
+  }
+
+  const contentType = request.headers
+    .get("content-type")
+    ?.split(";")[0]
+    .trim()
+    .toLowerCase();
+
+  if (contentType !== "application/json") {
+    throw new Error("INVALID_CONTENT_TYPE");
+  }
+
+  if (!request.body) {
+    throw new Error("EMPTY_BODY");
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalSize = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+
+      if (done) break;
+
+      totalSize += value.byteLength;
+
+      if (totalSize > MAX_BODY_SIZE) {
+        await reader.cancel();
+        throw new Error("BODY_TOO_LARGE");
+      }
+
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (totalSize === 0) {
+    throw new Error("EMPTY_BODY");
+  }
+
+  const bytes = new Uint8Array(totalSize);
+  let offset = 0;
+
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  let text: string;
+
+  try {
+    text = new TextDecoder("utf-8", {
+      fatal: true,
+    }).decode(bytes);
+  } catch {
+    throw new Error("INVALID_ENCODING");
+  }
+
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new Error("INVALID_JSON");
+  }
+}
 
 function validateDeliveryDistricts(
   value: unknown,
@@ -78,25 +213,44 @@ function validateDeliveryDistricts(
 }
 
 export async function PATCH(request: NextRequest) {
+  // Allow request-specific authentication during production rendering.
+  await connection();
+
   try {
     if (!isSameOrigin(request)) {
-      return NextResponse.json(
-        { success: false, message: "Invalid request origin." },
-        { status: 403 }
+      return jsonResponse(
+        {
+          success: false,
+          message: "Invalid request origin.",
+        },
+        403
       );
     }
 
     const admin = await getAdminUser();
 
     if (!admin) {
-      return NextResponse.json(
-        { success: false, message: "Administrator access required." },
-        { status: 403 }
+      return jsonResponse(
+        {
+          success: false,
+          message: "Administrator access required.",
+        },
+        403
+      );
+    }
+
+    if (!mongoose.isValidObjectId(admin.id)) {
+      return jsonResponse(
+        {
+          success: false,
+          message: "Invalid administrator account.",
+        },
+        403
       );
     }
 
     const limit = rateLimit(
-      `admin-product-update:${admin.id}`,
+      `admin-product-update:${admin.id}:${clientIp(request)}`,
       20,
       60_000
     );
@@ -110,6 +264,7 @@ export async function PATCH(request: NextRequest) {
         {
           status: 429,
           headers: {
+            ...CACHE_HEADERS,
             "Retry-After": String(limit.retryAfter),
           },
         }
@@ -119,44 +274,98 @@ export async function PATCH(request: NextRequest) {
     let body: unknown;
 
     try {
-      body = await request.json();
-    } catch {
-      return NextResponse.json(
-        { success: false, message: "Invalid JSON body." },
-        { status: 400 }
+      body = await readRequestBody(request);
+    } catch (error) {
+      const reason =
+        error instanceof Error ? error.message : "";
+
+      if (reason === "BODY_TOO_LARGE") {
+        return jsonResponse(
+          {
+            success: false,
+            message: "Request body is too large.",
+          },
+          413
+        );
+      }
+
+      if (reason === "INVALID_CONTENT_TYPE") {
+        return jsonResponse(
+          {
+            success: false,
+            message: "Content-Type must be application/json.",
+          },
+          415
+        );
+      }
+
+      return jsonResponse(
+        {
+          success: false,
+          message: "Invalid or incomplete request body.",
+        },
+        400
       );
     }
 
-    if (!body || typeof body !== "object" || Array.isArray(body)) {
-      return NextResponse.json(
-        { success: false, message: "Invalid request data." },
-        { status: 400 }
+    if (
+      !body ||
+      typeof body !== "object" ||
+      Array.isArray(body)
+    ) {
+      return jsonResponse(
+        {
+          success: false,
+          message: "Invalid request data.",
+        },
+        400
       );
     }
 
     const data = body as Record<string, unknown>;
+
+    if (
+      Object.keys(data).some(
+        (field) => !ALLOWED_FIELDS.has(field)
+      )
+    ) {
+      return jsonResponse(
+        {
+          success: false,
+          message: "The request contains unsupported fields.",
+        },
+        400
+      );
+    }
+
     const productId = data.productId;
 
-    // Accept either the legacy numeric product ID or MongoDB _id.
     const isNumericId =
       typeof productId === "number" &&
-      Number.isInteger(productId) &&
+      Number.isSafeInteger(productId) &&
       productId >= 1;
 
     const isMongoId =
       typeof productId === "string" &&
-      mongoose.isValidObjectId(productId);
+      /^[a-f\d]{24}$/i.test(productId);
 
     if (!isNumericId && !isMongoId) {
-      return NextResponse.json(
-        { success: false, message: "Invalid product ID." },
-        { status: 400 }
+      return jsonResponse(
+        {
+          success: false,
+          message: "Invalid product ID.",
+        },
+        400
       );
     }
 
     const productFilter = isMongoId
-      ? { _id: new mongoose.Types.ObjectId(productId as string) }
-      : { id: productId as number };
+      ? {
+          _id: new mongoose.Types.ObjectId(productId as string),
+        }
+      : {
+          id: productId as number,
+        };
 
     const updates: Record<string, unknown> = {};
 
@@ -166,12 +375,12 @@ export async function PATCH(request: NextRequest) {
         data.name.trim().length < 1 ||
         data.name.trim().length > 200
       ) {
-        return NextResponse.json(
+        return jsonResponse(
           {
             success: false,
             message: "Product name must be 1-200 characters.",
           },
-          { status: 400 }
+          400
         );
       }
 
@@ -181,14 +390,14 @@ export async function PATCH(request: NextRequest) {
     if ("description" in data) {
       if (
         typeof data.description !== "string" ||
-        data.description.length > 5000
+        data.description.trim().length > 5000
       ) {
-        return NextResponse.json(
+        return jsonResponse(
           {
             success: false,
             message: "Description cannot exceed 5000 characters.",
           },
-          { status: 400 }
+          400
         );
       }
 
@@ -200,9 +409,12 @@ export async function PATCH(request: NextRequest) {
         typeof data.category !== "string" ||
         !/^[a-z0-9-]{1,80}$/.test(data.category)
       ) {
-        return NextResponse.json(
-          { success: false, message: "Invalid product category." },
-          { status: 400 }
+        return jsonResponse(
+          {
+            success: false,
+            message: "Invalid product category.",
+          },
+          400
         );
       }
 
@@ -213,11 +425,15 @@ export async function PATCH(request: NextRequest) {
       if (
         typeof data.price !== "number" ||
         !Number.isFinite(data.price) ||
-        data.price < 0
+        data.price < 0 ||
+        data.price > MAX_PRICE
       ) {
-        return NextResponse.json(
-          { success: false, message: "Enter a valid selling price." },
-          { status: 400 }
+        return jsonResponse(
+          {
+            success: false,
+            message: "Enter a valid selling price.",
+          },
+          400
         );
       }
 
@@ -226,15 +442,19 @@ export async function PATCH(request: NextRequest) {
 
     if ("oldPrice" in data) {
       if (data.oldPrice === null) {
-        // Remove the previous price using $unset.
+        // The old price will be removed using $unset below.
       } else if (
         typeof data.oldPrice !== "number" ||
         !Number.isFinite(data.oldPrice) ||
-        data.oldPrice < 0
+        data.oldPrice < 0 ||
+        data.oldPrice > MAX_PRICE
       ) {
-        return NextResponse.json(
-          { success: false, message: "Enter a valid previous price." },
-          { status: 400 }
+        return jsonResponse(
+          {
+            success: false,
+            message: "Enter a valid previous price.",
+          },
+          400
         );
       } else {
         updates.oldPrice = data.oldPrice;
@@ -244,15 +464,16 @@ export async function PATCH(request: NextRequest) {
     if ("stock" in data) {
       if (
         typeof data.stock !== "number" ||
-        !Number.isInteger(data.stock) ||
-        data.stock < 0
+        !Number.isSafeInteger(data.stock) ||
+        data.stock < 0 ||
+        data.stock > MAX_STOCK
       ) {
-        return NextResponse.json(
+        return jsonResponse(
           {
             success: false,
-            message: "Stock must be a whole number of zero or more.",
+            message: "Stock must be a valid whole number.",
           },
-          { status: 400 }
+          400
         );
       }
 
@@ -264,13 +485,36 @@ export async function PATCH(request: NextRequest) {
         typeof data.status !== "string" ||
         !allowedStatuses.includes(data.status as ProductStatus)
       ) {
-        return NextResponse.json(
-          { success: false, message: "Invalid product status." },
-          { status: 400 }
+        return jsonResponse(
+          {
+            success: false,
+            message: "Invalid product status.",
+          },
+          400
         );
       }
 
       updates.status = data.status;
+    }
+
+    for (const flag of [
+      "featured",
+      "trending",
+      "topSelling",
+    ] as const) {
+      if (flag in data) {
+        if (typeof data[flag] !== "boolean") {
+          return jsonResponse(
+            {
+              success: false,
+              message: `Invalid value for ${flag}.`,
+            },
+            400
+          );
+        }
+
+        updates[flag] = data[flag];
+      }
     }
 
     if ("deliveryRegions" in data) {
@@ -286,44 +530,43 @@ export async function PATCH(request: NextRequest) {
         ) ||
         new Set(submittedRegions).size !== submittedRegions.length
       ) {
-        return NextResponse.json(
+        return jsonResponse(
           {
             success: false,
             message:
               "Select at least one valid delivery region. Duplicate or invalid regions are not allowed.",
           },
-          { status: 400 }
+          400
         );
       }
 
       updates.deliveryRegions = submittedRegions;
     }
 
+    await connectDB();
+
+    const existingProduct = await Product.findOne(productFilter)
+      .select("id price oldPrice category deliveryRegions")
+      .lean();
+
+    if (!existingProduct) {
+      return jsonResponse(
+        {
+          success: false,
+          message: "Product not found.",
+        },
+        404
+      );
+    }
+
     if ("deliveryDistricts" in data) {
-      // Use submitted regions when supplied; otherwise validate against
-      // the product's existing delivery regions.
-      let regionsForDistricts: string[];
-
-      if ("deliveryRegions" in updates) {
-        regionsForDistricts = updates.deliveryRegions as string[];
-      } else {
-        await connectDB();
-
-        const currentProduct = await Product.findOne(productFilter)
-          .select("deliveryRegions")
-          .lean();
-
-        if (!currentProduct) {
-          return NextResponse.json(
-            { success: false, message: "Product not found." },
-            { status: 404 }
-          );
-        }
-
-        regionsForDistricts = Array.isArray(currentProduct.deliveryRegions)
-          ? currentProduct.deliveryRegions
-          : [...allowedRegions];
-      }
+      const regionsForDistricts =
+        "deliveryRegions" in updates
+          ? (updates.deliveryRegions as string[])
+          : Array.isArray(existingProduct.deliveryRegions) &&
+              existingProduct.deliveryRegions.length > 0
+            ? existingProduct.deliveryRegions
+            : [...allowedRegions];
 
       const validatedDistricts = validateDeliveryDistricts(
         data.deliveryDistricts,
@@ -331,13 +574,13 @@ export async function PATCH(request: NextRequest) {
       );
 
       if (!validatedDistricts) {
-        return NextResponse.json(
+        return jsonResponse(
           {
             success: false,
             message:
               "Select at least one valid district for every selected delivery region. Duplicate or invalid districts are not allowed.",
           },
-          { status: 400 }
+          400
         );
       }
 
@@ -346,27 +589,40 @@ export async function PATCH(request: NextRequest) {
 
     const removingOldPrice = data.oldPrice === null;
 
-    if (Object.keys(updates).length === 0 && !removingOldPrice) {
-      return NextResponse.json(
+    if (
+      Object.keys(updates).length === 0 &&
+      !removingOldPrice
+    ) {
+      return jsonResponse(
         {
           success: false,
           message: "No valid product changes were supplied.",
         },
-        { status: 400 }
+        400
       );
     }
 
-    await connectDB();
+    if (
+      typeof updates.category === "string" &&
+      updates.category !== existingProduct.category
+    ) {
+      const activeCategory = await Category.findOne({
+        slug: updates.category,
+        isActive: true,
+      })
+        .select("_id")
+        .lean();
 
-    const existingProduct = await Product.findOne(productFilter)
-      .select("id price oldPrice")
-      .lean();
-
-    if (!existingProduct) {
-      return NextResponse.json(
-        { success: false, message: "Product not found." },
-        { status: 404 }
-      );
+      if (!activeCategory) {
+        return jsonResponse(
+          {
+            success: false,
+            message:
+              "This category is unavailable. Select an active category.",
+          },
+          400
+        );
+      }
     }
 
     const nextPrice =
@@ -384,19 +640,13 @@ export async function PATCH(request: NextRequest) {
       typeof nextOldPrice === "number" &&
       nextOldPrice <= nextPrice
     ) {
-      return NextResponse.json(
+      return jsonResponse(
         {
           success: false,
-          message: "Previous price must be higher than the selling price.",
+          message:
+            "Previous price must be higher than the selling price.",
         },
-        { status: 400 }
-      );
-    }
-
-    if (!mongoose.isValidObjectId(admin.id)) {
-      return NextResponse.json(
-        { success: false, message: "Invalid administrator account." },
-        { status: 403 }
+        400
       );
     }
 
@@ -407,12 +657,12 @@ export async function PATCH(request: NextRequest) {
       $unset?: Record<string, 1>;
     } = {};
 
-    if (Object.keys(updates).length > 0) {
-      updateOperation.$set = updates;
-    }
+    updateOperation.$set = updates;
 
     if (removingOldPrice) {
-      updateOperation.$unset = { oldPrice: 1 };
+      updateOperation.$unset = {
+        oldPrice: 1,
+      };
     }
 
     const updatedProduct = await Product.findOneAndUpdate(
@@ -423,43 +673,39 @@ export async function PATCH(request: NextRequest) {
         runValidators: true,
       }
     ).select(
-      "id name description category price oldPrice stock status images deliveryRegions deliveryDistricts"
+      "id name description category price oldPrice stock status featured trending topSelling images deliveryRegions deliveryDistricts"
     );
 
     if (!updatedProduct) {
-      return NextResponse.json(
-        { success: false, message: "Product could not be updated." },
-        { status: 404 }
+      return jsonResponse(
+        {
+          success: false,
+          message: "Product could not be updated.",
+        },
+        404
       );
     }
 
-    return NextResponse.json(
-      {
-        success: true,
-        message: "Product updated successfully.",
-        product: {
-          ...updatedProduct.toObject(),
-          _id: String(updatedProduct._id),
-        },
+    return jsonResponse({
+      success: true,
+      message: "Product updated successfully.",
+      product: {
+        ...updatedProduct.toObject(),
+        _id: String(updatedProduct._id),
       },
-      {
-        headers: {
-          "Cache-Control": "no-store",
-        },
-      }
-    );
+    });
   } catch (error) {
     console.error(
       "Admin product update error:",
       error instanceof Error ? error.message : "Unknown error"
     );
 
-    return NextResponse.json(
+    return jsonResponse(
       {
         success: false,
         message: "Unable to update product.",
       },
-      { status: 500 }
+      500
     );
   }
 }

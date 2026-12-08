@@ -1,4 +1,3 @@
-
 import Link from "next/link";
 import { categories } from "@/lib/products";
 import CartLink from "./CartLink";
@@ -20,6 +19,13 @@ export default function Header() {
           <AccountLink />
 
           <Link
+            href="/track-order"
+            className="hidden text-sm font-semibold text-green-700 hover:text-green-800 sm:inline"
+          >
+            Track Order
+          </Link>
+
+          <Link
             href="/help"
             className="hidden text-sm hover:text-green-700 lg:inline"
           >
@@ -32,19 +38,20 @@ export default function Header() {
         <form
           action="/search"
           role="search"
-          className="order-3 flex w-full min-w-0 flex-1 lg:order-2 lg:w-auto"
+          className="order-3 flex w-full min-w-0 basis-full flex-none lg:order-2 lg:w-auto lg:basis-0 lg:flex-1"
         >
           <input
             name="q"
+            dir="ltr"
             maxLength={100}
             aria-label="Search products, brands and categories"
             placeholder="Search products, brands and categories"
-            className="w-full min-w-0 rounded-l-full bg-gray-100 px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-green-600 sm:px-4"
+            className="min-h-11 w-full min-w-0 rounded-l-full bg-gray-100 px-4 py-2.5 text-base text-gray-900 placeholder:text-gray-500 outline-none focus:ring-2 focus:ring-green-600 sm:text-sm"
           />
 
           <button
             type="submit"
-            className="shrink-0 rounded-r-full bg-green-600 px-4 py-2 text-sm font-semibold text-white hover:bg-green-700 sm:px-6"
+            className="min-h-11 shrink-0 rounded-r-full bg-green-600 px-3 py-2.5 text-sm font-semibold text-white hover:bg-green-700 sm:px-6"
           >
             Search
           </button>
