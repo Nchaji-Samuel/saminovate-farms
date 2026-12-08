@@ -219,16 +219,24 @@ export default function AdminDataBundles() {
 
       // Prepare the plan information for the administrator API.
       // The API requires type="plan" when updating an existing plan.
-      const payload = {
-        type: "plan",
-        id: editingPlanId || undefined,
-        network: selectedNetwork,
-        productType,
-        sizeLabel: sizeLabel.trim(),
-        sizeMB: numericSize,
-        price: numericPrice,
-        stock: numericStock,
-      };
+      const payload = editingPlanId
+        ? {
+            type: "plan",
+            id: editingPlanId,
+            productType,
+            sizeLabel: sizeLabel.trim(),
+            sizeMB: numericSize,
+            price: numericPrice,
+            stock: numericStock,
+          }
+        : {
+            network: selectedNetwork,
+            productType,
+            sizeLabel: sizeLabel.trim(),
+            sizeMB: numericSize,
+            price: numericPrice,
+            stock: numericStock,
+          };
 
       // Use POST for new plans and PATCH for existing plans.
       const response = await fetch("/api/admin/data-bundles", {

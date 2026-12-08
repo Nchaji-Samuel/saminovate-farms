@@ -109,8 +109,8 @@ export default function TrackOrderPage() {
           </h1>
 
           <p className="mx-auto mt-3 max-w-xl text-sm leading-6 text-gray-600 sm:text-base">
-            Enter the phone number used when placing your order to find your
-            paid orders and check delivery progress.
+            Enter the phone number used at checkout and the payment reference
+            from your receipt to check your paid physical order.
           </p>
         </div>
 
@@ -124,19 +124,20 @@ export default function TrackOrderPage() {
                 htmlFor="paymentReference"
                 className="mb-2 block text-sm font-semibold"
               >
-                Payment reference (optional)
+                Payment reference
               </label>
 
               <input
                 id="paymentReference"
                 type="text"
                 autoComplete="off"
+                required
                 maxLength={100}
                 value={paymentReference}
                 onChange={(event) =>
                   setPaymentReference(event.target.value)
                 }
-                placeholder="Optional: enter a specific payment reference"
+                placeholder="Enter your SF payment reference"
                 className="w-full rounded-lg border border-gray-300 px-4 py-3 text-sm outline-none transition focus:border-green-700 focus:ring-2 focus:ring-green-100"
               />
             </div>

@@ -138,13 +138,11 @@ export async function POST(request: NextRequest) {
       return jsonResponse({ success: false, message: "Enter a valid Ghana phone number." }, 400);
     }
 
-    if (
-      paymentReference &&
-      (paymentReference.length < 8 ||
-        paymentReference.length > 100 ||
-        !/^[a-zA-Z0-9_-]+$/.test(paymentReference))
-    ) {
-      return jsonResponse({ success: false, message: "Enter a valid payment reference or leave it blank." }, 400);
+    if (!/^SF-[a-f0-9]{24}$/i.test(paymentReference)) {
+      return jsonResponse(
+        { success: false, message: "Enter the valid physical-order payment reference shown on your receipt." },
+        400
+      );
     }
 
     await connectDB();
@@ -163,7 +161,7 @@ export async function POST(request: NextRequest) {
       ],
     };
 
-    if (paymentReference) query.paymentReference = paymentReference;
+    query.paymentReference = paymentReference;
 
     // Physical Order collection only. Data Bundle orders are excluded.
     const foundOrders = await Order.find(query)
